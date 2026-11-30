@@ -51,7 +51,7 @@ enum MachOInjector {
     static let VERSION_1_0_0: UInt32 = 0x00010000
 
     static func injectDylibMachO(_ data: Data, loadPath: String, weak: Bool = false) throws -> Data {
-        let fatMagicBE = readU32(data, 0, .big)
+        let fatMagicBE = readU32(data, 0, .big) ?? 0
         if fatMagicBE == FAT_MAGIC || fatMagicBE == FAT_CIGAM || fatMagicBE == FAT_MAGIC_64 || fatMagicBE == FAT_CIGAM_64 {
             return try injectFat(data, magic: fatMagicBE, loadPath: loadPath, weak: weak)
         }

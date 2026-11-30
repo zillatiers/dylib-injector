@@ -2,7 +2,7 @@ name: IPAInjector
 options:
   bundleIdPrefix: com.zillatiers
   deploymentTarget:
-    iOS: "15.0"
+    iOS: "16.0"
 targets:
   IPAInjector:
     type: application
@@ -14,7 +14,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.zillatiers.IPAInjector
         PRODUCT_NAME: IPAInjector
         TARGETED_DEVICE_FAMILY: "1,2"
-        IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+        IPHONEOS_DEPLOYMENT_TARGET: "16.0"
         SWIFT_VERSION: "5.7"
         CODE_SIGN_STYLE: Manual
         CODE_SIGNING_ALLOWED: NO
