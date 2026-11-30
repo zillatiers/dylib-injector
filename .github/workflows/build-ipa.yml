@@ -1,0 +1,55 @@
+name: build-ipa
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned iOS app
+        run: |
+          set -euo pipefail
+          rm -rf build dist
+          xcodebuild \
+            -project IPAInjector.xcodeproj \
+            -scheme IPAInjector \
+            -sdk iphoneos \
+            -configuration Release \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CLEAN=YES \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP="$(find build/Build/Products/Release-iphoneos -maxdepth 1 -type d -name 'IPAInjector.app' | head -n 1)"
+          if [ -z "$APP" ]; then
+            echo "IPAInjector.app not found"
+            find build/Build/Products -maxdepth 3 -type d | head -50
+            exit 1
+          fi
+          rm -rf dist
+          mkdir -p dist/Payload
+          cp -R "$APP" dist/Payload/IPAInjector.app
+          ditto -c -k --keepParent dist/Payload dist/IPAInjector-iPad-unsigned.ipa
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: IPAInjector-iPad-unsigned
+          path: dist/IPAInjector-iPad-unsigned.ipa
+          if-no-files-found: error

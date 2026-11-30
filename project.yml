@@ -1,0 +1,22 @@
+name: IPAInjector
+options:
+  bundleIdPrefix: com.zillatiers
+  deploymentTarget:
+    iOS: "15.0"
+targets:
+  IPAInjector:
+    type: application
+    platform: iOS
+    sources:
+      - IPAInjector
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.zillatiers.IPAInjector
+        PRODUCT_NAME: IPAInjector
+        TARGETED_DEVICE_FAMILY: "1,2"
+        IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+        SWIFT_VERSION: "5.7"
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        INFOPLIST_FILE: IPAInjector/Info.plist
