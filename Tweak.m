@@ -13,6 +13,7 @@
 #import <Foundation/Foundation.h>
 #import <StoreKit/StoreKit.h>
 #import <objc/runtime.h>
+#import <dispatch/dispatch.h>
 #import <stdio.h>
 
 #define TAG @"[CF-IAP] "
@@ -106,6 +107,34 @@ static NSError *hook_error(id self, SEL _cmd) {
     return nil; // socks down the "cannot connect to iTunes Store" error path
 }
 
+// ---- kill the "please update" gate ----
+// The version/update model exposes -needUpdate and -forceUpdate BOOL getters;
+// the update manager also has -checkAppVersion / -compareVersion:toVersion:.
+// Force the decision to "no update needed" on any class that looks like that.
+static BOOL cf_return_no(id self, SEL _cmd) { return NO; }
+
+static int install_update_hooks(void) {
+    int count = objc_getClassList(NULL, 0);
+    if (count <= 0) return 0;
+    Class *classes = (Class *)malloc(sizeof(Class) * (size_t)count);
+    if (!classes) return 0;
+    count = objc_getClassList(classes, count);
+    int hits = 0;
+    for (int i = 0; i < count; i++) {
+        Class c = classes[i];
+        if (!c) continue;
+        BOOL hasNeed  = class_getInstanceMethod(c, @selector(needUpdate))  != NULL;
+        BOOL hasForce = class_getInstanceMethod(c, @selector(forceUpdate)) != NULL;
+        BOOL hasCheck = class_getInstanceMethod(c, @selector(checkAppVersion)) != NULL;
+        if (!hasCheck && !(hasNeed && hasForce)) continue;
+        if (hasNeed)  method_setImplementation(class_getInstanceMethod(c, @selector(needUpdate)),  (IMP)cf_return_no);
+        if (hasForce) method_setImplementation(class_getInstanceMethod(c, @selector(forceUpdate)), (IMP)cf_return_no);
+        hits++;
+    }
+    free(classes);
+    return hits;
+}
+
 __attribute__((constructor))
 static void cfi_init(void) {
     Class q  = objc_getClass("SKPaymentQueue");
@@ -124,5 +153,11 @@ static void cfi_init(void) {
         Method e = class_getInstanceMethod(tx, @selector(error));
         if (e) method_setImplementation(e, (IMP)hook_error);
     }
-    NSLog(@"%@loaded  SKPaymentQueue=%p  SKPaymentTransaction=%p", TAG, q, tx);
+    int hits = install_update_hooks();
+    NSLog(@"%@loaded  SKPaymentQueue=%p  SKPaymentTransaction=%p  updateHooks=%d", TAG, q, tx, hits);
+    // class registration can lag on some Swift-injected paths — retry twice
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ install_update_hooks(); });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ install_update_hooks(); });
 }
