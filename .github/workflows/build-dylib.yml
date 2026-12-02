@@ -1,0 +1,27 @@
+name: build-dylib
+on:
+  push:
+    branches: [main]
+    paths: [ "Tweak.m", ".github/workflows/build-dylib.yml" ]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build arm64 dylib
+        run: |
+          set -euo pipefail
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang \
+            -target arm64-apple-ios14.0 \
+            -isysroot "$SDK" \
+            -dynamiclib -fobjc-arc -O2 \
+            -framework Foundation -framework StoreKit \
+            -o Tweak.dylib Tweak.m
+          file Tweak.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Tweak-dylib
+          path: Tweak.dylib
+          if-no-files-found: error
