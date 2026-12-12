@@ -717,9 +717,9 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
             guard t > 0.05, t < maxDistance else { continue }
 
             // Point-in-rectangle inside the measured patch, offset by the
-            // extent's centre (which is not always the anchor origin).
+            // plane's centre (which is not always the anchor origin).
             let p = localOrigin + localDir * t
-            let c = extent.center
+            let c = plane.center
             guard abs(p.x - c.x) <= halfW, abs(p.z - c.z) <= halfH else { continue }
 
             nearest = min(nearest ?? t, t)
