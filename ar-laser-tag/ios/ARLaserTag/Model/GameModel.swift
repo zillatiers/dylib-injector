@@ -78,7 +78,6 @@ final class GameModel: ObservableObject {
     private var deliberateLeave = false
 
     var onCollabData: ((Data) -> Void)?
-    var onWorldMapData: ((Data) -> Void)?
 
     init() {
         connectivity.onMessage = { [weak self] msg, peerName in
@@ -92,9 +91,6 @@ final class GameModel: ObservableObject {
         }
         connectivity.onCollaborationData = { [weak self] data in
             self?.onCollabData?(data)
-        }
-        connectivity.onWorldMap = { [weak self] data in
-            self?.onWorldMapData?(data)
         }
         connectivity.$discovered
             .receive(on: RunLoop.main)
@@ -121,6 +117,7 @@ final class GameModel: ObservableObject {
         isHost = true
         deliberateLeave = false
         roster = [RosterEntry(id: myID, name: myName, team: 0, isHost: true)]
+        Diag.log("lobby host name=\(myName)")
         connectivity.start(displayName: myName, hosting: true)
     }
 
@@ -129,15 +126,18 @@ final class GameModel: ObservableObject {
         isHost = false
         deliberateLeave = false
         roster = []
+        Diag.log("lobby browse name=\(myName)")
         connectivity.start(displayName: myName, hosting: false)
     }
 
     func join(_ game: DiscoveredGame) {
         isHost = false
+        Diag.log("lobby join host=\(game.hostName)")
         connectivity.join(game)
     }
 
     func leaveAll() {
+        Diag.log("lobby leave phase=\(phase) host=\(isHost)")
         deliberateLeave = true
         connectivity.stopAll()
         hostTimer?.invalidate()
@@ -179,6 +179,7 @@ final class GameModel: ObservableObject {
 
     func startMatch() {
         guard isHost else { return }
+        Diag.log("match start roster=\(roster.count) peers=\(connectivity.connectedPeers.count)")
         startMatchInternal()
         var msg = NetMessage(t: "start")
         msg.remaining = Self.matchSeconds

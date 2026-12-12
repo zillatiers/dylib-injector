@@ -25,12 +25,7 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
     private var lastFireAt = Date.distantPast
     private var cancellables = Set<AnyCancellable>()
     private var rigBuilt = false
-    private var mapTimer: Timer?
-    private var lastMapSent = Date.distantPast
-    private var worldMapApplied = false
-    private var mapsSent = 0
-    private var lastMapPeerCount = 0
-    private var sentMapThisMatch = false
+    private var loggedPlayingFrame = false
 
     // MARK: - setup
 
@@ -39,33 +34,6 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
         self.game = game
         game.onCollabData = { [weak self] data in
             self?.applyCollaboration(data)
-        }
-        game.onWorldMapData = { [weak self] data in
-            self?.applyWorldMap(data)
-        }
-        // Host: push a world map as soon as anyone connects, and again when the
-        // round starts, so every client runs in the host's coordinate frame.
-        game.$connectedCount
-            .receive(on: RunLoop.main)
-            .sink { [weak self] count in
-                guard count > 0 else { return }
-                self?.sendWorldMapIfPossible()
-            }
-            .store(in: &cancellables)
-        game.$phase
-            .receive(on: RunLoop.main)
-            .sink { [weak self] phase in
-                guard let self else { return }
-                if phase == .playing {
-                    self.sendWorldMapIfPossible()
-                } else {
-                    self.sentMapThisMatch = false
-                    self.mapsSent = 0
-                }
-            }
-            .store(in: &cancellables)
-        mapTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
-            self?.sendWorldMapIfPossible()
         }
         game.$aiming
             .receive(on: RunLoop.main)
@@ -117,7 +85,14 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
     // MARK: - ARSessionDelegate
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
-        guard let game, game.phase == .playing else { return }
+        guard let game, game.phase == .playing else {
+            loggedPlayingFrame = false
+            return
+        }
+        if !loggedPlayingFrame {
+            loggedPlayingFrame = true
+            Diag.log("ar first playing frame mapping=\(frame.worldMappingStatus.rawValue)")
+        }
         ensureRig()
         let now = Date()
         if now.timeIntervalSince(lastPoseSent) >= 0.1 {
@@ -127,82 +102,26 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     func session(_ session: ARSession, didOutputCollaborationData data: ARSession.CollaborationData) {
-        guard let game else { return }
-        let archived = (try? NSKeyedArchiver.archivedData(withRootObject: data, requiringSecureCoding: true))
-            ?? (try? NSKeyedArchiver.archivedData(withRootObject: data, requiringSecureCoding: false))
-        guard let archivedData = archived else { return }
+        guard let game, game.connectedCount > 0 else { return }
+        // ARKit emits this many times per second. Only build the archive when
+        // a peer can actually carry it, and accept that a rare encoding miss
+        // is fine — the next packet lands milliseconds later.
+        guard let archivedData = try? NSKeyedArchiver.archivedData(
+            withRootObject: data,
+            requiringSecureCoding: true
+        ) else { return }
         game.connectivity.sendCollaboration(archivedData, reliable: data.priority == .critical)
-    }
-
-    // Host side: archive the live world map and ship it to every guest. This
-    // gives guests the host's exact origin instead of waiting on a mid-match
-    // collaborative merge.
-    private func sendWorldMapIfPossible() {
-        guard let game, game.isHost, game.connectedCount > 0 else { return }
-        let peerCount = game.connectedCount
-        let newPeer = peerCount != lastMapPeerCount
-        // One map at match start, one per roster change, then a few spaced
-        // retries for guests whose relocalization has not converged yet.
-        guard (!sentMapThisMatch || newPeer || mapsSent < 6), mapsSent < 10,
-              Date().timeIntervalSince(lastMapSent) > 2,
-              let session = sceneView?.session,
-              let frame = session.currentFrame,
-              frame.worldMappingStatus == .mapped || frame.worldMappingStatus == .extending
-        else { return }
-        lastMapSent = Date()
-        lastMapPeerCount = peerCount
-        sentMapThisMatch = true
-        mapsSent += 1
-
-        // Only ARSession can mint a world map; the frame exposes status, not
-        // the map itself. Async on an arbitrary queue, so hop back to main.
-        let connectivity = game.connectivity
-        session.getCurrentWorldMap { map, _ in
-            guard let map else { return }
-            guard let data = (try? NSKeyedArchiver.archivedData(withRootObject: map, requiringSecureCoding: true))
-                    ?? (try? NSKeyedArchiver.archivedData(withRootObject: map, requiringSecureCoding: false))
-            else { return }
-            DispatchQueue.main.async {
-                connectivity.sendWorldMap(data)
-            }
-        }
-    }
-
-    // Guest side: run the session from the host's map. Relocalization puts the
-    // camera in the host's world frame, so pose broadcasts compare directly.
-    private func applyWorldMap(_ archived: Data) {
-        guard let game, !game.isHost, !worldMapApplied, let view = sceneView else { return }
-        guard let map = (try? NSKeyedUnarchiver.unarchivedObject(ofClass: ARWorldMap.self, from: archived))
-                ?? (NSKeyedUnarchiver.unarchiveObject(with: archived) as? ARWorldMap)
-        else { return }
-        worldMapApplied = true
-
-        let config = ARWorldTrackingConfiguration()
-        config.planeDetection = [.horizontal]
-        config.environmentTexturing = .automatic
-        config.worldAlignment = .gravity
-        config.isCollaborationEnabled = true
-        config.initialWorldMap = map
-        view.session.run(config, options: [.resetTracking, .removeExistingAnchors])
-
-        // A session reset swaps the point-of-view node; re-hang the weapon on
-        // the new one next frame or the gun vanishes after relocalizing.
-        rigBuilt = false
-        rigNode?.removeFromParentNode()
-        rigNode = nil
-        swayNode = nil
-        kickNode = nil
-        muzzleNode = nil
-        flashNode = nil
     }
 
     private func applyCollaboration(_ archived: Data) {
         guard let sceneView else { return }
-        guard let data = (try? NSKeyedUnarchiver.unarchivedObject(
+        // Per Apple: if this decode fails, the peer runs an incompatible ARKit
+        // build. Skipping is the supported response; the legacy unarchiver is
+        // not, so foreign data never gets a second chance to be misparsed.
+        guard let data = try? NSKeyedUnarchiver.unarchivedObject(
             ofClass: ARSession.CollaborationData.self,
             from: archived
-        )) ?? (NSKeyedUnarchiver.unarchiveObject(with: archived) as? ARSession.CollaborationData)
-        else { return }
+        ) else { return }
         sceneView.session.update(with: data)
     }
 
