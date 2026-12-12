@@ -89,19 +89,29 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         onFrame?(frame)
-        guard let game, game.phase == .playing else {
-            loggedPlayingFrame = false
-            return
-        }
-        if !loggedPlayingFrame {
-            loggedPlayingFrame = true
-            Diag.log("ar first playing frame mapping=\(frame.worldMappingStatus.rawValue)")
-        }
-        ensureRig()
+        guard let game else { return }
         let now = Date()
-        if now.timeIntervalSince(lastPoseSent) >= 0.1 {
-            lastPoseSent = now
-            game.broadcastPose(frame.camera.transform)
+        switch game.phase {
+        case .playing:
+            if !loggedPlayingFrame {
+                loggedPlayingFrame = true
+                Diag.log("ar first playing frame mapping=\(frame.worldMappingStatus.rawValue)")
+            }
+            ensureRig()
+            if now.timeIntervalSince(lastPoseSent) >= 0.1 {
+                lastPoseSent = now
+                game.broadcastPose(frame.camera.transform)
+            }
+        case .lobby:
+            loggedPlayingFrame = false
+            // Slow heartbeat so a scanning player can find this device in the
+            // shared world; 4 Hz is plenty for a stationary lobby.
+            if now.timeIntervalSince(lastPoseSent) >= 0.25 {
+                lastPoseSent = now
+                game.broadcastPose(frame.camera.transform)
+            }
+        case .ended:
+            loggedPlayingFrame = false
         }
     }
 

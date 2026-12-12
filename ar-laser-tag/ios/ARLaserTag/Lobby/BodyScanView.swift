@@ -1,167 +1,221 @@
 import SwiftUI
+import Foundation
 
-// Full-screen scan flow. Prop the iPad, stand back, sweep front then back.
-struct BodyScanView: View {
+// Camera-visible scan screen. The AR view sits behind this whole stack, so the
+// live feed is never covered — only a thin scrim at the edges, a body-shape
+// guide in the middle, and the controls. The player can see exactly what the
+// scanner sees and stand inside the outline.
+struct BodyScanOverlay: View {
     @EnvironmentObject var game: GameModel
     @ObservedObject var ar: ARController
-    @Environment(\.dismiss) private var dismiss
+    let target: ScanTarget
     @StateObject private var scanner = BodyScanController()
+    @State private var started = false
+    @State private var saved = false
+
+    private var isSelf: Bool { target.id == game.myID }
+
+    private var guideColor: Color {
+        switch scanner.stage {
+        case .idle, .countdown:
+            return Color.white.opacity(0.55)
+        case .front, .turn, .back:
+            return scanner.targetLocked || isSelf ? Theme.accent : Theme.warn
+        case .result:
+            return scanner.sample != nil ? Theme.accent : Theme.warn
+        }
+    }
 
     var body: some View {
-        ZStack {
-            Color(red: 0.03, green: 0.05, blue: 0.06)
-                .ignoresSafeArea()
+        GeometryReader { geo in
+            ZStack {
+                scrim
 
-            VStack(spacing: 24) {
-                header
+                BodySilhouetteGuide(color: guideColor)
+                    .frame(
+                        width: min(geo.size.width * 0.40, 330),
+                        height: min(geo.size.height * 0.64, 620)
+                    )
+                    .position(x: geo.size.width / 2, y: geo.size.height * 0.50)
+                    .allowsHitTesting(false)
 
-                switch scanner.stage {
-                case .idle:
-                    instructions
-                case .countdown, .front, .turn, .back:
-                    liveScan
-                case .result:
-                    resultPanel
+                VStack(spacing: 16) {
+                    topBar
+                    Spacer(minLength: 0)
+                    statusCard
+                    controls
                 }
-
-                Spacer(minLength: 0)
-
-                footer
+                .padding(.horizontal, 28)
+                .padding(.vertical, 22)
             }
-            .padding(40)
-            .frame(maxWidth: 760)
         }
-        .onDisappear { scanner.cancel() }
-    }
-
-    private var header: some View {
-        VStack(spacing: 8) {
-            Text("BODY SCAN")
-                .font(.system(size: 30, weight: .black, design: .rounded))
-                .tracking(3)
-                .foregroundColor(Theme.text)
-            Text("The app learns your actual hit box. No more tagging thin air.")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundColor(Theme.dim)
-                .multilineTextAlignment(.center)
+        .statusBarHidden(true)
+        .onAppear {
+            guard !started else { return }
+            started = true
+            scanner.begin(with: ar, game: game, target: target)
+        }
+        .onDisappear {
+            scanner.cancel()
         }
     }
 
-    private var instructions: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            step(1, "Prop the iPad up at chest height, 2–3 m away from where you'll stand.")
-            step(2, "Tap START, then step into frame so your whole body is visible.")
-            step(3, "Front pass: turn slowly left and right.")
-            step(4, "It will tell you to turn around — same thing with your back to the iPad.")
+    // MARK: chrome
 
-            if game.myBody.scanned {
-                HStack(spacing: 8) {
-                    Image(systemName: "checkmark.seal.fill")
-                        .foregroundColor(Theme.accent)
-                    Text("Saved body: \(game.myBody.summary)")
-                        .font(.system(size: 13, weight: .semibold))
+    private var scrim: some View {
+        ZStack {
+            LinearGradient(
+                colors: [Color.black.opacity(0.62), Color.black.opacity(0.05), Color.black.opacity(0.62)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+
+            VStack {
+                Rectangle().fill(Color.black.opacity(0.35)).frame(height: 1)
+                Spacer()
+                Rectangle().fill(Color.black.opacity(0.35)).frame(height: 1)
+            }
+            .allowsHitTesting(false)
+        }
+    }
+
+    private var topBar: some View {
+        HStack(alignment: .top, spacing: 14) {
+            Button {
+                scanner.cancel()
+                game.endScan()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 16, weight: .heavy))
+                    .foregroundColor(Theme.text)
+                    .frame(width: 44, height: 44)
+                    .background(Color.black.opacity(0.55))
+                    .clipShape(Circle())
+                    .overlay(Circle().stroke(Theme.stroke, lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(isSelf ? "SCANNING YOURSELF" : "SCANNING")
+                    .font(.system(size: 11, weight: .heavy))
+                    .tracking(2.2)
+                    .foregroundColor(Theme.dim)
+                Text(target.name.uppercased())
+                    .font(.system(size: 28, weight: .black, design: .rounded))
+                    .foregroundColor(Theme.text)
+                    .lineLimit(1)
+                Text(isSelf ? "front pass, then back pass" : "walk around them, keep the whole body in frame")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(Theme.dim)
+            }
+
+            Spacer(minLength: 0)
+
+            VStack(alignment: .trailing, spacing: 6) {
+                HStack(spacing: 7) {
+                    Circle()
+                        .fill(scanner.targetLocked || (isSelf && scanner.pointCount > 200) ? Theme.accent : Theme.warn)
+                        .frame(width: 8, height: 8)
+                    Text(lockLabel)
+                        .font(.system(size: 11, weight: .heavy))
+                        .tracking(1)
                         .foregroundColor(Theme.text)
                 }
-                .padding(.top, 4)
+                Text("\(scanner.pointCount.formatted()) pts")
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .foregroundColor(Theme.dim)
             }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(22)
-        .panel()
-    }
-
-    private func step(_ n: Int, _ text: String) -> some View {
-        HStack(alignment: .top, spacing: 12) {
-            Text("\(n)")
-                .font(.system(size: 12, weight: .heavy, design: .rounded))
-                .foregroundColor(.black.opacity(0.85))
-                .frame(width: 22, height: 22)
-                .background(Theme.accent)
-                .clipShape(Circle())
-            Text(text)
-                .font(.system(size: 14))
-                .foregroundColor(Theme.text.opacity(0.9))
-                .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(Color.black.opacity(0.55))
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(Theme.stroke, lineWidth: 1)
+            )
         }
     }
 
-    private var liveScan: some View {
-        VStack(spacing: 20) {
-            Text(scanner.message)
-                .font(.system(size: 18, weight: .heavy))
-                .tracking(1.2)
-                .foregroundColor(Theme.accent)
-                .multilineTextAlignment(.center)
-                .frame(minHeight: 26)
-
-            ZStack(alignment: .leading) {
-                Capsule().fill(Color.white.opacity(0.1)).frame(height: 12)
-                GeometryReader { geo in
-                    Capsule()
-                        .fill(Theme.accent)
-                        .frame(width: max(0, min(1, scanner.progress)) * geo.size.width, height: 12)
-                }
-                .frame(height: 12)
-            }
-            .frame(height: 12)
-
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(scanner.pointCount > 400 ? Theme.accent : Theme.warn)
-                    .frame(width: 8, height: 8)
-                Text("\(scanner.pointCount.formatted()) body points")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(Theme.dim)
-            }
-
-            Text("Keep the iPad pointed at you. Move slowly — fast sweeps blur the capture.")
-                .font(.system(size: 12))
-                .foregroundColor(Theme.dim)
-                .multilineTextAlignment(.center)
+    private var lockLabel: String {
+        if isSelf { return scanner.pointCount > 200 ? "BODY IN VIEW" : "STEP CLOSER" }
+        if scanner.targetLocked {
+            return "LOCKED · \(String(format: "%.1f", scanner.targetDistance)) m"
         }
-        .padding(26)
-        .panel()
+        return "WAITING FOR \(target.name.uppercased())"
     }
 
-    private var resultPanel: some View {
-        VStack(spacing: 16) {
-            if let sample = scanner.sample {
-                Image(systemName: "figure.stand")
-                    .font(.system(size: 44))
-                    .foregroundColor(Theme.accent)
-                Text("CAPTURED")
-                    .font(.system(size: 13, weight: .heavy))
-                    .tracking(2)
-                    .foregroundColor(Theme.dim)
-                Text(sample.summary)
-                    .font(.system(size: 34, weight: .black, design: .rounded))
-                    .foregroundColor(Theme.text)
-                Text("shoulders × chest depth")
-                    .font(.system(size: 12))
-                    .foregroundColor(Theme.dim)
-            } else {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 38))
-                    .foregroundColor(Theme.warn)
-                Text(scanner.message)
-                    .font(.system(size: 14))
+    @ViewBuilder
+    private var statusCard: some View {
+        VStack(spacing: 12) {
+            switch scanner.stage {
+            case .idle, .countdown, .front, .turn, .back:
+                Text(scanner.message.isEmpty ? "Point the camera at the body and hold still." : scanner.message)
+                    .font(.system(size: 16, weight: .heavy))
+                    .tracking(0.6)
                     .foregroundColor(Theme.text)
                     .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity)
+
+                progressBar
+
+                Text("The outline is the target zone. Fit the person inside it, then move around them slowly — the counter climbing means real body points are being captured.")
+                    .font(.system(size: 11))
+                    .foregroundColor(Theme.dim)
+                    .multilineTextAlignment(.center)
+
+            case .result:
+                if let sample = scanner.sample {
+                    Text("CAPTURED")
+                        .font(.system(size: 11, weight: .heavy))
+                        .tracking(2.4)
+                        .foregroundColor(Theme.dim)
+                    Text(sample.summary)
+                        .font(.system(size: 36, weight: .black, design: .rounded))
+                        .foregroundColor(Theme.text)
+                    Text("shoulders × chest depth · height \(String(format: "%.2f", sample.height)) m")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(Theme.dim)
+                } else {
+                    Text(scanner.message)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(Theme.text)
+                        .multilineTextAlignment(.center)
+                }
             }
         }
+        .padding(18)
+        .frame(maxWidth: 560)
+        .background(Color.black.opacity(0.62))
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(Theme.stroke, lineWidth: 1)
+        )
         .frame(maxWidth: .infinity)
-        .padding(26)
-        .panel()
     }
 
-    private var footer: some View {
-        HStack(spacing: 14) {
+    private var progressBar: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.white.opacity(0.12))
+                Capsule()
+                    .fill(Theme.accent)
+                    .frame(width: max(0, min(1, scanner.progress)) * geo.size.width)
+            }
+        }
+        .frame(height: 8)
+    }
+
+    private var controls: some View {
+        HStack(spacing: 12) {
             switch scanner.stage {
             case .idle:
                 Button {
-                    scanner.begin(with: ar)
+                    scanner.begin(with: ar, game: game, target: target)
                 } label: {
-                    primaryLabel("Start scan", icon: "viewfinder")
+                    primaryLabel("START SCAN", icon: "viewfinder")
                 }
                 .buttonStyle(.plain)
 
@@ -169,68 +223,186 @@ struct BodyScanView: View {
                 Button {
                     scanner.cancel()
                 } label: {
-                    secondaryLabel("Cancel scan", icon: "xmark")
+                    secondaryLabel("STOP", icon: "stop.fill")
                 }
                 .buttonStyle(.plain)
 
             case .result:
-                if scanner.sample != nil {
+                if let sample = scanner.sample {
                     Button {
-                        if let sample = scanner.sample {
-                            game.saveBody(sample)
-                            Diag.log("scan saved from ui")
-                        }
-                        dismiss()
+                        guard !saved else { return }
+                        saved = true
+                        game.saveBody(sample, for: target.id)
+                        game.endScan()
                     } label: {
-                        primaryLabel("Save body", icon: "checkmark")
+                        primaryLabel("SAVE FOR \(target.name.uppercased())", icon: "checkmark")
                     }
                     .buttonStyle(.plain)
+                    .disabled(saved)
+                    .opacity(saved ? 0.5 : 1)
                 }
                 Button {
-                    scanner.begin(with: ar)
+                    scanner.begin(with: ar, game: game, target: target)
                 } label: {
-                    secondaryLabel(scanner.sample == nil ? "Try again" : "Rescan", icon: "arrow.clockwise")
+                    secondaryLabel(scanner.sample == nil ? "TRY AGAIN" : "RESCAN", icon: "arrow.clockwise")
                 }
                 .buttonStyle(.plain)
             }
 
             Button {
                 scanner.cancel()
-                dismiss()
+                game.endScan()
             } label: {
-                secondaryLabel("Close", icon: "xmark.circle")
+                secondaryLabel("CLOSE", icon: "xmark.circle")
             }
             .buttonStyle(.plain)
         }
+        .frame(maxWidth: 620)
     }
+
+    // MARK: buttons
 
     private func primaryLabel(_ title: String, icon: String) -> some View {
         HStack(spacing: 8) {
             Image(systemName: icon)
             Text(title)
-                .font(.system(size: 16, weight: .bold))
+                .font(.system(size: 15, weight: .heavy))
+                .tracking(0.8)
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 13)
+        .padding(.vertical, 14)
         .background(Theme.accent)
         .foregroundColor(Color.black.opacity(0.85))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
     }
 
     private func secondaryLabel(_ title: String, icon: String) -> some View {
         HStack(spacing: 8) {
             Image(systemName: icon)
             Text(title)
-                .font(.system(size: 15, weight: .semibold))
+                .font(.system(size: 14, weight: .bold))
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 12)
-        .background(Color.white.opacity(0.07))
+        .padding(.vertical, 13)
+        .background(Color.black.opacity(0.55))
         .foregroundColor(Theme.text)
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
                 .stroke(Theme.stroke, lineWidth: 1)
         )
+    }
+}
+
+// Stand-in human outline: dashed head, shoulders, torso, legs, plus shoulder
+// and hip ticks so the player can judge fit without measuring anything.
+struct BodySilhouetteGuide: View {
+    var color: Color
+
+    private let design = CGSize(width: 200, height: 430)
+
+    var body: some View {
+        GeometryReader { geo in
+            let scale = min(geo.size.width / design.width, geo.size.height / design.height)
+            let ox = (geo.size.width - design.width * scale) / 2
+            let oy = (geo.size.height - design.height * scale) / 2
+
+            ZStack {
+                outline(scale, ox, oy)
+                    .stroke(
+                        color,
+                        style: StrokeStyle(lineWidth: 2.4, lineCap: .round, lineJoin: .round, dash: [9, 7])
+                    )
+                    .shadow(color: color.opacity(0.5), radius: 8)
+
+                head(scale, ox, oy)
+                    .stroke(
+                        color,
+                        style: StrokeStyle(lineWidth: 2.4, lineCap: .round, dash: [9, 7])
+                    )
+                    .shadow(color: color.opacity(0.5), radius: 8)
+
+                shoulderTicks(scale, ox, oy)
+                    .stroke(
+                        color.opacity(0.85),
+                        style: StrokeStyle(lineWidth: 1.6, lineCap: .round)
+                    )
+
+                cornerBrackets(scale, ox, oy)
+                    .stroke(
+                        color.opacity(0.55),
+                        style: StrokeStyle(lineWidth: 1.6, lineCap: .round)
+                    )
+            }
+        }
+        .opacity(0.95)
+    }
+
+    // MARK: path builders
+
+    private func outline(_ s: CGFloat, _ ox: CGFloat, _ oy: CGFloat) -> Path {
+        Path { p in
+            let m: (CGFloat, CGFloat) -> CGPoint = { x, y in
+                CGPoint(x: ox + x * s, y: oy + y * s)
+            }
+            p.move(to: m(62, 116))
+            p.addCurve(to: m(68, 252), control1: m(57, 172), control2: m(61, 214))
+            p.addLine(to: m(72, 302))
+            p.addLine(to: m(74, 376))
+            p.addLine(to: m(93, 376))
+            p.addLine(to: m(96, 306))
+            p.addLine(to: m(100, 268))
+            p.addLine(to: m(104, 306))
+            p.addLine(to: m(107, 376))
+            p.addLine(to: m(126, 376))
+            p.addLine(to: m(128, 302))
+            p.addLine(to: m(132, 252))
+            p.addCurve(to: m(138, 116), control1: m(139, 214), control2: m(143, 172))
+            p.addCurve(to: m(62, 116), control1: m(128, 92), control2: m(72, 92))
+            p.closeSubpath()
+        }
+    }
+
+    private func head(_ s: CGFloat, _ ox: CGFloat, _ oy: CGFloat) -> Path {
+        Path { p in
+            let center = CGPoint(x: ox + 100 * s, y: oy + 62 * s)
+            let r = 34 * s
+            p.addEllipse(in: CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2))
+        }
+    }
+
+    private func shoulderTicks(_ s: CGFloat, _ ox: CGFloat, _ oy: CGFloat) -> Path {
+        Path { p in
+            let m: (CGFloat, CGFloat) -> CGPoint = { x, y in
+                CGPoint(x: ox + x * s, y: oy + y * s)
+            }
+            // shoulder span, slightly past the outline on both sides
+            p.move(to: m(48, 122))
+            p.addLine(to: m(152, 122))
+            // hip span
+            p.move(to: m(62, 254))
+            p.addLine(to: m(138, 254))
+            // center line
+            p.move(to: m(100, 100))
+            p.addLine(to: m(100, 400))
+        }
+    }
+
+    private func cornerBrackets(_ s: CGFloat, _ ox: CGFloat, _ oy: CGFloat) -> Path {
+        Path { p in
+            let m: (CGFloat, CGFloat) -> CGPoint = { x, y in
+                CGPoint(x: ox + x * s, y: oy + y * s)
+            }
+            let arm: CGFloat = 22
+            let left: CGFloat = 42
+            let right: CGFloat = 158
+            let top: CGFloat = 14
+            let bottom: CGFloat = 410
+
+            p.move(to: m(left, top + arm)); p.addLine(to: m(left, top)); p.addLine(to: m(left + arm, top))
+            p.move(to: m(right - arm, top)); p.addLine(to: m(right, top)); p.addLine(to: m(right, top + arm))
+            p.move(to: m(left, bottom - arm)); p.addLine(to: m(left, bottom)); p.addLine(to: m(left + arm, bottom))
+            p.move(to: m(right - arm, bottom)); p.addLine(to: m(right, bottom)); p.addLine(to: m(right, bottom - arm))
+        }
     }
 }

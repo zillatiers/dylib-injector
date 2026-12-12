@@ -5,7 +5,6 @@ struct LobbyView: View {
     @ObservedObject var ar: ARController
     @EnvironmentObject var game: GameModel
     @State private var name: String = UserDefaults.standard.string(forKey: "playerName") ?? ""
-    @State private var showScan = false
 
     var body: some View {
         ZStack {
@@ -28,10 +27,6 @@ struct LobbyView: View {
                 footer
             }
             .padding(.vertical, 30)
-        }
-        .fullScreenCover(isPresented: $showScan) {
-            BodyScanView(ar: ar)
-                .environmentObject(game)
         }
     }
 
@@ -68,6 +63,8 @@ struct LobbyView: View {
                 .onChange(of: name) { newValue in
                     UserDefaults.standard.set(newValue, forKey: "playerName")
                 }
+
+            teamPicker
 
             if game.isHost {
                 Label("Hosting on this iPad", systemImage: "antenna.radiowaves.left.and.right")
@@ -106,7 +103,7 @@ struct LobbyView: View {
 
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("HIT BOX")
+                    Text("YOUR BODY")
                         .font(.system(size: 10, weight: .bold))
                         .tracking(1.6)
                         .foregroundColor(Theme.dim)
@@ -118,11 +115,11 @@ struct LobbyView: View {
                 }
                 Spacer()
                 Button {
-                    showScan = true
+                    game.beginSelfScan()
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "viewfinder")
-                        Text(game.myBody.scanned ? "Rescan" : "Scan body")
+                        Text(game.myBody.scanned ? "Rescan" : "Scan self")
                             .font(.system(size: 12, weight: .bold))
                     }
                     .foregroundColor(.black.opacity(0.85))
@@ -139,6 +136,57 @@ struct LobbyView: View {
         .padding(20)
         .frame(maxWidth: 430, maxHeight: .infinity, alignment: .topLeading)
         .panel()
+    }
+
+    private var teamPicker: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("TEAM")
+                .font(.system(size: 10, weight: .bold))
+                .tracking(1.6)
+                .foregroundColor(Theme.dim)
+
+            HStack(spacing: 8) {
+                teamButton(0)
+                teamButton(1)
+            }
+
+            if game.roster.count >= 2 {
+                let blues = game.roster.filter { $0.team == 0 }.count
+                if blues == 0 || blues == game.roster.count {
+                    Text("Everyone is on \(Theme.teamName(game.teamChoice)) — nobody can tag. Pick opposite colours.")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(Theme.warn)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    private func teamButton(_ team: Int) -> some View {
+        let selected = game.teamChoice == team
+        let color = Theme.teamColor(team)
+        return Button {
+            game.chooseTeam(team)
+        } label: {
+            HStack(spacing: 7) {
+                Circle()
+                    .fill(color)
+                    .frame(width: 9, height: 9)
+                Text(Theme.teamName(team))
+                    .font(.system(size: 13, weight: .heavy))
+                    .tracking(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 10)
+            .background(selected ? color.opacity(0.22) : Color.white.opacity(0.05))
+            .foregroundColor(selected ? color : Theme.dim)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(selected ? color.opacity(0.8) : Theme.stroke, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
     }
 
     private var nearbyList: some View {
@@ -202,9 +250,22 @@ struct LobbyView: View {
                     .tracking(2)
                     .foregroundColor(Theme.dim)
                 Spacer()
+                if !game.roster.isEmpty {
+                    HStack(spacing: 10) {
+                        ForEach(0..<2, id: \.self) { team in
+                            HStack(spacing: 4) {
+                                Circle().fill(Theme.teamColor(team)).frame(width: 7, height: 7)
+                                Text("\(game.roster.filter { $0.team == team }.count)")
+                                    .font(.system(size: 11, weight: .bold, design: .rounded))
+                                    .foregroundColor(Theme.dim)
+                            }
+                        }
+                    }
+                }
                 Text("\(game.roster.count) player\(game.roster.count == 1 ? "" : "s")")
                     .font(.system(size: 12))
                     .foregroundColor(Theme.dim)
+                    .padding(.leading, 4)
             }
 
             if game.roster.isEmpty {
@@ -223,40 +284,15 @@ struct LobbyView: View {
                 .padding(.vertical, 30)
             }
 
+            Text(game.isHost
+                 ? "Tap SCAN on a player, then walk around them with the camera. Tap a team chip to move that player."
+                 : "Tap SCAN on a player, then walk around them with the camera.")
+                .font(.system(size: 11))
+                .foregroundColor(Theme.dim)
+                .fixedSize(horizontal: false, vertical: true)
+
             ForEach(game.roster) { entry in
-                HStack(spacing: 10) {
-                    Circle()
-                        .fill(Theme.teamColor(entry.team))
-                        .frame(width: 10, height: 10)
-                    Text(entry.name)
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundColor(Theme.text)
-                    if entry.id == game.myID {
-                        Text("YOU")
-                            .font(.system(size: 9, weight: .heavy))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 3)
-                            .background(Theme.accent.opacity(0.18))
-                            .foregroundColor(Theme.accent)
-                            .clipShape(Capsule())
-                    }
-                    if entry.isHost {
-                        Text("HOST")
-                            .font(.system(size: 9, weight: .heavy))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 3)
-                            .background(Theme.warn.opacity(0.16))
-                            .foregroundColor(Theme.warn)
-                            .clipShape(Capsule())
-                    }
-                    Spacer()
-                    Text(entry.team == 0 ? "TEAM A" : "TEAM B")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundColor(Theme.dim)
-                }
-                .padding(11)
-                .background(Color.white.opacity(0.05))
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                rosterRow(entry)
             }
 
             Spacer(minLength: 0)
@@ -284,6 +320,94 @@ struct LobbyView: View {
         .padding(20)
         .frame(maxWidth: 430, maxHeight: .infinity, alignment: .topLeading)
         .panel()
+    }
+
+    private func rosterRow(_ entry: RosterEntry) -> some View {
+        let scanned = game.hasBody(for: entry.id)
+        return HStack(spacing: 10) {
+            Circle()
+                .fill(Theme.teamColor(entry.team))
+                .frame(width: 10, height: 10)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(entry.name)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(Theme.text)
+                        .lineLimit(1)
+                    if entry.id == game.myID {
+                        tinyBadge("YOU", color: Theme.accent)
+                    }
+                    if entry.isHost {
+                        tinyBadge("HOST", color: Theme.warn)
+                    }
+                }
+                HStack(spacing: 6) {
+                    Text(Theme.teamName(entry.team))
+                        .font(.system(size: 10, weight: .heavy))
+                        .tracking(0.8)
+                        .foregroundColor(Theme.teamColor(entry.team))
+                    Text("·")
+                        .font(.system(size: 10))
+                        .foregroundColor(Theme.dim)
+                    Text(scanned ? "body scanned" : "body not scanned")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(scanned ? Theme.accent : Theme.dim)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            if game.isHost {
+                Button {
+                    game.setTeam(playerID: entry.id, team: 1 - entry.team)
+                } label: {
+                    Text(Theme.teamName(1 - entry.team))
+                        .font(.system(size: 10, weight: .heavy))
+                        .tracking(0.6)
+                        .foregroundColor(Theme.dim)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(Color.white.opacity(0.05))
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
+            Button {
+                game.beginScan(entry)
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: scanned ? "checkmark.seal.fill" : "viewfinder")
+                        .font(.system(size: 11, weight: .bold))
+                    Text(scanned ? "RESCAN" : "SCAN")
+                        .font(.system(size: 10, weight: .heavy))
+                        .tracking(0.6)
+                }
+                .foregroundColor(scanned ? Theme.accent : Color.black.opacity(0.85))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(scanned ? Color.white.opacity(0.07) : Theme.accent)
+                .clipShape(Capsule())
+                .overlay(
+                    Capsule().stroke(scanned ? Theme.stroke : Color.clear, lineWidth: 1)
+                )
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(11)
+        .background(Color.white.opacity(0.05))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private func tinyBadge(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.system(size: 9, weight: .heavy))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(color.opacity(0.18))
+            .foregroundColor(color)
+            .clipShape(Capsule())
     }
 
     private var footer: some View {

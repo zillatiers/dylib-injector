@@ -3,16 +3,19 @@ import ARKit
 import Combine
 import simd
 
-// The body scan. The player props the iPad up, stands 2–3 m in front of it,
-// turns their front to the camera, then their back. ARKit feature points that
-// sit inside a forward cone and close to the camera are kept; the cross-section
-// of the densest cluster becomes the player's hit volume. Runs on the existing
-// session — no second ARKit session, no config swap between phases, no
-// person-segmentation semantics (not in the current SDK).
+// The body scan. Two modes, same capture path:
 //
-// Why this exists: the iPad pose alone says where a player stands, not how wide
-// they are. Without a measured body, the hit test degenerates into a sphere
-// around the device and every stray shot lands.
+//  • SELF  — prop the iPad up, stand 2–3 m in front of it, sweep front then
+//    back. Used when a player is alone or wants to rescan their own volume.
+//  • PAIRED — another player stands still and the scanner walks around them
+//    with the camera. The target's iPad pose (shared through ARKit
+//    collaboration) says exactly where their body is in the world, so the
+//    feature-point cloud is clipped to a cylinder around that pose and the
+//    room never contaminates the fit.
+//
+// Why this exists: the iPad pose alone says where a player stands, not how
+// wide they are. Without a measured body, the hit test degenerates into a
+// sphere around the other iPad and every stray shot lands.
 final class BodyScanController: ObservableObject {
     enum Stage: Equatable {
         case idle
@@ -28,35 +31,60 @@ final class BodyScanController: ObservableObject {
     @Published var pointCount: Int = 0
     @Published var sample: BodyProfile?
     @Published var message: String = ""
+    // Paired mode only: is the target's pose fresh enough to capture against,
+    // and how far away is their device.
+    @Published var targetLocked = false
+    @Published var targetDistance: Float = 0
 
     private weak var ar: ARController?
+    private weak var game: GameModel?
+    private var target: ScanTarget?
+    private var paired = false
+
     private var points: [SIMD3<Float>] = []
     private var cameraOrigin = SIMD3<Float>(repeating: 0)
     private var cameraForward = SIMD3<Float>(0, 0, -1)
     private var startedAt = Date()
     private var frameTick = 0
 
-    // Timeline, seconds from start.
+    // Timeline, seconds from start. A paired scan is one continuous orbit
+    // instead of a front/back turn.
     private let countdownSeconds = 3.0
     private let passSeconds = 8.0
+    private let pairedPassSeconds = 12.0
     private let turnSeconds = 4.0
-    private var totalSeconds: Double { countdownSeconds + passSeconds * 2 + turnSeconds }
+    private var totalSeconds: Double {
+        paired ? countdownSeconds + pairedPassSeconds
+               : countdownSeconds + passSeconds * 2 + turnSeconds
+    }
 
     private let maxPoints = 60_000
 
     // MARK: control
 
-    func begin(with ar: ARController) {
+    func begin(with ar: ARController, game: GameModel, target: ScanTarget?) {
         self.ar = ar
+        self.game = game
+        self.target = target
+        paired = target != nil && target?.id != game.myID
+
         points.removeAll(keepingCapacity: true)
         frameTick = 0
-        pointCount = 0
-        progress = 0
-        sample = nil
-        message = ""
+        emit { [weak self] in
+            guard let self else { return }
+            self.pointCount = 0
+            self.progress = 0
+            self.sample = nil
+            self.stage = .countdown
+            self.targetLocked = false
+            self.targetDistance = 0
+            self.message = self.paired
+                ? "GET \(self.target?.name.uppercased() ?? "THEM") IN FRAME"
+                : "STAND 2–3 m IN FRONT OF THE iPAD"
+        }
         startedAt = Date()
-        stage = .countdown
-        Diag.log("scan begin")
+        Diag.log("scan begin paired=\(paired) target=\(target?.name ?? "self")")
+
         ar.onFrame = { [weak self] frame in
             self?.consume(frame)
         }
@@ -66,45 +94,80 @@ final class BodyScanController: ObservableObject {
         finish(cancelled: true)
     }
 
+    // MARK: publishing
+
+    // ARSessionDelegate calls arrive off the main thread; @Published must not.
+    private func emit(_ block: @escaping () -> Void) {
+        if Thread.isMainThread {
+            block()
+        } else {
+            DispatchQueue.main.async(execute: block)
+        }
+    }
+
     // MARK: timeline
 
     private func consume(_ frame: ARFrame) {
         let elapsed = Date().timeIntervalSince(startedAt)
-        let frontStart = countdownSeconds
-        let turnStart = countdownSeconds + passSeconds
-        let backStart = turnStart + turnSeconds
-        let done = backStart + passSeconds
 
-        switch stage {
-        case .countdown:
-            if elapsed >= frontStart {
-                stage = .front
-                message = "FRONT PASS — turn slowly left and right"
+        if paired {
+            if stage == .countdown, elapsed >= countdownSeconds {
+                let name = target?.name.uppercased() ?? "TARGET"
+                emit { [weak self] in
+                    self?.stage = .front
+                    self?.message = "SCANNING \(name) — walk around them slowly"
+                }
             }
-        case .front:
-            harvest(frame)
-            if elapsed >= turnStart {
-                stage = .turn
-                message = "TURN AROUND — put your back to the iPad"
+            if stage == .front || stage == .back {
+                harvest(frame)
+                if elapsed >= countdownSeconds + pairedPassSeconds {
+                    finish(cancelled: false)
+                    return
+                }
             }
-        case .turn:
-            if elapsed >= backStart {
-                stage = .back
-                message = "BACK PASS — turn slowly left and right"
-            }
-        case .back:
-            harvest(frame)
-            if elapsed >= done {
-                finish(cancelled: false)
+        } else {
+            let frontStart = countdownSeconds
+            let turnStart = countdownSeconds + passSeconds
+            let backStart = turnStart + turnSeconds
+            let done = backStart + passSeconds
+
+            switch stage {
+            case .countdown:
+                if elapsed >= frontStart {
+                    emit { [weak self] in
+                        self?.stage = .front
+                        self?.message = "FRONT PASS — turn slowly left and right"
+                    }
+                }
+            case .front:
+                harvest(frame)
+                if elapsed >= turnStart {
+                    emit { [weak self] in
+                        self?.stage = .turn
+                        self?.message = "TURN AROUND — put your back to the iPad"
+                    }
+                }
+            case .turn:
+                if elapsed >= backStart {
+                    emit { [weak self] in
+                        self?.stage = .back
+                        self?.message = "BACK PASS — turn slowly left and right"
+                    }
+                }
+            case .back:
+                harvest(frame)
+                if elapsed >= done {
+                    finish(cancelled: false)
+                    return
+                }
+            case .idle, .result:
                 return
             }
-        case .idle, .result:
-            return
         }
 
         let p = min(1, max(0, elapsed / totalSeconds))
         if abs(p - progress) > 0.01 {
-            progress = p
+            emit { [weak self] in self?.progress = p }
         }
     }
 
@@ -128,27 +191,72 @@ final class BodyScanController: ObservableObject {
         cameraForward = flatForward
 
         let cloud = frame.rawFeaturePoints?.points ?? []
-        for point in cloud {
-            let offset = point - origin
-            let distance = simd_length(offset)
-            guard distance > 0.6, distance < 4.5 else { continue }
 
-            // Forward cone: the player stands in front of the propped iPad.
-            let flat = SIMD3<Float>(offset.x, 0, offset.z)
-            let flatLength = simd_length(flat)
-            guard flatLength > 0.2 else { continue }
-            let alignment = simd_dot(flat / flatLength, flatForward)
-            guard alignment > 0.76 else { continue }   // about ±40°
+        if paired {
+            guard let game, let id = target?.id,
+                  let pose = game.livePose(id, maxAge: 2.0) else {
+                if targetLocked {
+                    emit { [weak self] in self?.targetLocked = false }
+                }
+                return
+            }
+            let device = SIMD3<Float>(
+                pose.columns.3.x,
+                pose.columns.3.y,
+                pose.columns.3.z
+            )
+            let toTarget = simd_length(device - origin)
+            if !targetLocked {
+                emit { [weak self] in self?.targetLocked = true }
+            }
+            let shownDistance = Float((toTarget * 10).rounded() / 10)
+            if abs(shownDistance - targetDistance) > 0.05 {
+                emit { [weak self] in self?.targetDistance = shownDistance }
+            }
 
-            // Human height band around the camera.
-            guard abs(offset.y) < 1.9 else { continue }
+            // Clip to a cylinder around the target's iPad. Their body trails
+            // behind the device and is roughly half a metre wide, so 0.95 m
+            // of horizontal radius keeps the person and drops the walls.
+            for point in cloud {
+                let offset = point - device
+                let horizontal = sqrt(offset.x * offset.x + offset.z * offset.z)
+                guard horizontal < 0.95 else { continue }
+                guard offset.y > -1.15, offset.y < 0.70 else { continue }
 
-            points.append(point)
-            if points.count >= maxPoints { break }
+                let distance = simd_length(point - origin)
+                guard distance > 0.8 else { continue }
+                guard abs(distance - toTarget) < 0.70 else { continue }
+
+                points.append(point)
+                if points.count >= maxPoints { break }
+            }
+        } else {
+            if targetLocked {
+                emit { [weak self] in self?.targetLocked = false }
+            }
+            for point in cloud {
+                let offset = point - origin
+                let distance = simd_length(offset)
+                guard distance > 0.6, distance < 4.5 else { continue }
+
+                // Forward cone: the player stands in front of the propped iPad.
+                let flat = SIMD3<Float>(offset.x, 0, offset.z)
+                let flatLength = simd_length(flat)
+                guard flatLength > 0.2 else { continue }
+                let alignment = simd_dot(flat / flatLength, flatForward)
+                guard alignment > 0.76 else { continue }   // about ±40°
+
+                // Human height band around the camera.
+                guard abs(offset.y) < 1.9 else { continue }
+
+                points.append(point)
+                if points.count >= maxPoints { break }
+            }
         }
 
         if pointCount != points.count {
-            pointCount = points.count
+            let count = points.count
+            emit { [weak self] in self?.pointCount = count }
         }
     }
 
@@ -159,31 +267,47 @@ final class BodyScanController: ObservableObject {
 
         if cancelled {
             Diag.log("scan cancel")
-            stage = .idle
+            emit { [weak self] in
+                guard let self else { return }
+                self.stage = .idle
+                self.pointCount = 0
+                self.progress = 0
+                self.targetLocked = false
+                self.targetDistance = 0
+                self.message = ""
+            }
             points.removeAll()
-            pointCount = 0
-            progress = 0
             return
         }
 
         let captured = fit(points)
+        let name = target?.name ?? "you"
         if let captured {
-            sample = captured
-            stage = .result
-            message = ""
-            Diag.log("scan ok w=\(captured.shoulderWidth) d=\(captured.chestDepth) h=\(captured.height) pts=\(points.count)")
+            emit { [weak self] in
+                guard let self else { return }
+                self.sample = captured
+                self.stage = .result
+                self.message = ""
+                self.progress = 1
+            }
+            Diag.log("scan ok target=\(name) w=\(captured.shoulderWidth) d=\(captured.chestDepth) h=\(captured.height) pts=\(points.count)")
         } else {
-            sample = nil
-            stage = .result
-            message = "Not enough of you in view. Stand 2–3 m back, full body in frame, then scan again."
-            Diag.log("scan empty pts=\(points.count)")
+            let hint = paired
+                ? "Could not see \(name)'s body. Get within 1.5–3 m, keep their whole body in frame, and orbit slowly."
+                : "Not enough of you in view. Stand 2–3 m back, full body in frame, then scan again."
+            emit { [weak self] in
+                guard let self else { return }
+                self.sample = nil
+                self.stage = .result
+                self.message = hint
+                self.progress = 1
+            }
+            Diag.log("scan empty target=\(name) pts=\(points.count)")
         }
-        progress = 1
     }
 
-    // Keep the nearest dense cluster: the person stands closer to the propped
-    // iPad than the wall behind them, so a distance percentile plus a horizontal
-    // recentre strips the room out of the cloud.
+    // Self-scan only: keep the nearest dense cluster, since the person stands
+    // closer to the propped iPad than the wall behind them.
     private func focus(_ cloud: [SIMD3<Float>]) -> [SIMD3<Float>] {
         let distances = cloud.map { simd_length($0 - cameraOrigin) }.sorted()
         let cutoffIndex = min(distances.count - 1, Int(Double(distances.count) * 0.45))
@@ -203,7 +327,9 @@ final class BodyScanController: ObservableObject {
     // shoulders gives width, the minor axis gives chest depth.
     private func fit(_ cloud: [SIMD3<Float>]) -> BodyProfile? {
         guard cloud.count >= 150 else { return nil }
-        let focused = focus(cloud)
+        // Paired captures are already clipped around the target, so the
+        // room-stripping recentre would only throw good points away.
+        let focused = paired ? cloud : focus(cloud)
         guard focused.count >= 120 else { return nil }
 
         let ys = focused.map { $0.y }
@@ -254,7 +380,7 @@ final class BodyScanController: ObservableObject {
         // p10..p90 spans about 80% of a roughly uniform cross-section; scale up.
         let width = (percentile(along, 0.90) - percentile(along, 0.10)) * 1.15
         let depth = (percentile(across, 0.90) - percentile(across, 0.10)) * 1.15
-        // A propped camera usually misses the feet, so lift the vertical extent.
+        // A capture usually misses the feet, so lift the vertical extent.
         let span = percentile(ys, 0.95) - percentile(ys, 0.05)
 
         return BodyProfile(

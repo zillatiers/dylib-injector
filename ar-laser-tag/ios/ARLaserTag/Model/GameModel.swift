@@ -15,6 +15,13 @@ struct FeedItem: Identifiable {
     let mine: Bool
 }
 
+// Whose body the scan overlay is currently measuring. `id` is a roster player,
+// which may be this device (self scan) or a peer (walk around them and scan).
+struct ScanTarget: Identifiable, Equatable {
+    let id: String
+    let name: String
+}
+
 // Every screen talks to this object. Host is authoritative for damage; clients
 // ask, host validates, everyone gets the same hitResult.
 final class GameModel: ObservableObject {
@@ -65,10 +72,19 @@ final class GameModel: ObservableObject {
     @Published var lastOpponentPose = Date.distantPast
 
     // Physical hit volumes. `myBody` is this player's scan; `bodyProfiles` is
-    // what every peer told us theirs is. A shot is tested against the scanned
-    // shape, never against a sphere around the other iPad.
+    // what every peer told us theirs is — either measured by themselves or by
+    // another player walking around them with the scan open. A shot is tested
+    // against the scanned shape, never against a sphere around the other iPad.
     @Published var myBody = BodyProfile.load()
     @Published var bodyProfiles: [String: BodyProfile] = [:]
+
+    // Scan overlay routing: non-nil means the camera-visible scan screen is up.
+    @Published var scanTarget: ScanTarget?
+
+    // Manual team pick. Default blue; persisted so a player keeps their side
+    // between launches until they tap the other colour.
+    static let teamStoreKey = "teamChoice.v1"
+    @Published var teamChoice: Int = UserDefaults.standard.object(forKey: GameModel.teamStoreKey) as? Int ?? 0
 
     let connectivity = Connectivity()
 
@@ -126,7 +142,7 @@ final class GameModel: ObservableObject {
         myName = clean(name)
         isHost = true
         deliberateLeave = false
-        roster = [RosterEntry(id: myID, name: myName, team: 0, isHost: true)]
+        roster = [RosterEntry(id: myID, name: myName, team: teamChoice, isHost: true)]
         Diag.log("lobby host name=\(myName)")
         connectivity.start(displayName: myName, hosting: true)
     }
@@ -154,6 +170,7 @@ final class GameModel: ObservableObject {
         hostTimer = nil
         isHost = false
         phase = .lobby
+        scanTarget = nil
         roster = []
         poses = [:]
         posesAt = [:]
@@ -191,6 +208,7 @@ final class GameModel: ObservableObject {
     func startMatch() {
         guard isHost else { return }
         Diag.log("match start roster=\(roster.count) peers=\(connectivity.connectedPeers.count)")
+        scanTarget = nil
         publishBody()
         startMatchInternal()
         var msg = NetMessage(t: "start")
@@ -254,6 +272,7 @@ final class GameModel: ObservableObject {
         hostTimer = nil
         connectivity.send(NetMessage(t: "lobby"))
         phase = .lobby
+        scanTarget = nil
         poses = [:]
         resetSelf()
     }
@@ -268,6 +287,7 @@ final class GameModel: ObservableObject {
         var msg = NetMessage(t: "hello")
         msg.id = myID
         msg.name = myName
+        msg.team = teamChoice
         msg.body = myBody
         connectivity.send(msg)
     }
@@ -307,12 +327,20 @@ final class GameModel: ObservableObject {
             guard isHost, let id = m.id, let name = m.name else { return }
             if let peerName { peerToPlayer[peerName.trimmingCharacters(in: .whitespaces)] = id }
             if let body = m.body { bodyProfiles[id] = body }
-            if !roster.contains(where: { $0.id == id }) {
-                let team = roster.count % 2
+            if let index = roster.firstIndex(where: { $0.id == id }) {
+                roster[index].name = name
+                if let team = m.team { roster[index].team = team == 0 ? 0 : 1 }
+            } else {
+                let team = (m.team.map { $0 == 0 ? 0 : 1 }) ?? (roster.count % 2)
                 roster.append(RosterEntry(id: id, name: name, team: team, isHost: false))
             }
             broadcastRoster()
             publishBody()
+
+        case "team":
+            // Client picked a colour after joining; the host owns the roster.
+            guard isHost, let id = m.id, let team = m.team else { return }
+            setTeam(playerID: id, team: team)
 
         case "roster":
             if let players = m.players, !isHost {
@@ -321,8 +349,15 @@ final class GameModel: ObservableObject {
             }
 
         case "body":
-            if let id = m.id, let body = m.body, id != myID {
+            // A body measurement belongs to `m.id`, whoever captured it.
+            // Connectivity already relays host-received messages to every other
+            // peer, so a scan taken on one device lands on all of them.
+            if let id = m.id, let body = m.body {
                 bodyProfiles[id] = body
+                if id == myID {
+                    myBody = body
+                    body.save()
+                }
             }
 
         case "start":
@@ -332,6 +367,7 @@ final class GameModel: ObservableObject {
                 }
                 if !roster.contains(where: { $0.id == myID }) { sendHello() }
                 phase = .playing
+                scanTarget = nil
                 poses = [:]
                 resetSelf()
                 remaining = m.remaining ?? Self.matchSeconds
@@ -399,6 +435,7 @@ final class GameModel: ObservableObject {
         case "lobby":
             if !isHost {
                 phase = .lobby
+                scanTarget = nil
                 poses = [:]
                 resetSelf()
             }
@@ -573,11 +610,74 @@ final class GameModel: ObservableObject {
         return bodyProfiles[id] ?? .standard
     }
 
-    func saveBody(_ profile: BodyProfile) {
-        myBody = profile
-        profile.save()
-        Diag.log("body saved w=\(profile.shoulderWidth) d=\(profile.chestDepth) h=\(profile.height)")
-        publishBody()
+    func hasBody(for id: String) -> Bool {
+        bodyProfile(for: id).scanned
+    }
+
+    // MARK: - scan routing
+
+    func beginScan(_ entry: RosterEntry) {
+        scanTarget = ScanTarget(id: entry.id, name: entry.name)
+        Diag.log("scan route target=\(entry.name) self=\(entry.id == myID)")
+    }
+
+    func beginSelfScan() {
+        scanTarget = ScanTarget(id: myID, name: myName.isEmpty ? "you" : myName)
+        Diag.log("scan route self")
+    }
+
+    func endScan() {
+        scanTarget = nil
+    }
+
+    // A measured volume is stored against the player it belongs to, not against
+    // the device that did the measuring. Scanning Zuo from your iPad updates
+    // Zuo's hit box on every device.
+    func saveBody(_ profile: BodyProfile, for id: String) {
+        var body = profile
+        body.scanned = true
+        if id == myID {
+            myBody = body
+            body.save()
+        } else {
+            bodyProfiles[id] = body
+        }
+        Diag.log("body saved for=\(id) self=\(id == myID) w=\(body.shoulderWidth) d=\(body.chestDepth) h=\(body.height)")
+        var msg = NetMessage(t: "body")
+        msg.id = id
+        msg.body = body
+        connectivity.send(msg)
+    }
+
+    // MARK: - teams
+
+    func chooseTeam(_ team: Int) {
+        let t = team == 0 ? 0 : 1
+        guard t != teamChoice else { return }
+        teamChoice = t
+        UserDefaults.standard.set(t, forKey: GameModel.teamStoreKey)
+        Diag.log("team choose \(t)")
+        if isHost {
+            setTeam(playerID: myID, team: t)
+        } else {
+            var msg = NetMessage(t: "team")
+            msg.id = myID
+            msg.team = t
+            connectivity.send(msg)
+        }
+    }
+
+    // Host only. Also used as the host's override on a roster row.
+    func setTeam(playerID: String, team: Int) {
+        guard isHost, let index = roster.firstIndex(where: { $0.id == playerID }) else { return }
+        let t = team == 0 ? 0 : 1
+        guard roster[index].team != t else { return }
+        roster[index].team = t
+        if playerID == myID {
+            teamChoice = t
+            UserDefaults.standard.set(t, forKey: GameModel.teamStoreKey)
+        }
+        broadcastRoster()
     }
 
     func publishBody() {
@@ -588,7 +688,10 @@ final class GameModel: ObservableObject {
     }
 
     func broadcastPose(_ matrix: simd_float4x4) {
-        guard phase == .playing else { return }
+        // Poses flow in the lobby too, at a slower cadence: another player has
+        // to be locatable in the shared world before you can walk up and scan
+        // their body.
+        guard phase == .playing || phase == .lobby else { return }
         var msg = NetMessage(t: "pose")
         msg.id = myID
         msg.matrix = matrix.floatArray

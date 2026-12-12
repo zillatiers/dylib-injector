@@ -118,6 +118,7 @@ struct GameView: View {
                 .buttonStyle(.plain)
 
                 hpChip
+                teamChip
                 linkChip
                 Spacer()
             }
@@ -137,6 +138,21 @@ struct GameView: View {
             Text("\(game.hp)")
                 .font(.system(size: 13, weight: .bold, design: .rounded))
                 .foregroundColor(Theme.text)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .panel(radius: 12)
+    }
+
+    private var teamChip: some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(Theme.teamColor(game.myTeam))
+                .frame(width: 8, height: 8)
+            Text(Theme.teamName(game.myTeam))
+                .font(.system(size: 12, weight: .heavy))
+                .tracking(1)
+                .foregroundColor(Theme.teamColor(game.myTeam))
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)

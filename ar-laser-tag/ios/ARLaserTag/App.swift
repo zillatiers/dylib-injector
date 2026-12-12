@@ -26,11 +26,20 @@ struct RootView: View {
                 .ignoresSafeArea()
 
             if game.phase == .lobby {
-                LobbyView(ar: ar)
+                if let target = game.scanTarget {
+                    // The scan screen replaces the lobby instead of covering it,
+                    // so the live AR camera feed is what the player sees.
+                    BodyScanOverlay(ar: ar, target: target)
+                        .id(target.id)
+                        .transition(.opacity)
+                } else {
+                    LobbyView(ar: ar)
+                }
             } else {
                 GameView(ar: ar)
             }
         }
+        .animation(.easeInOut(duration: 0.18), value: game.scanTarget)
         .statusBarHidden(true)
         .onAppear { ar.attach(to: game) }
     }
