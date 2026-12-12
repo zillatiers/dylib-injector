@@ -509,18 +509,25 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
             }
         }
 
-        let query = ARRaycastQuery(
-            origin: origin,
-            direction: direction,
-            allowing: [.existingPlaneGeometry, .existingPlaneInfinite, .estimatedPlane],
-            alignment: .any
-        )
-        for result in session.raycast(query) {
-            let p = result.worldTransform.columns.3
-            let distance = simd_length(SIMD3<Float>(p.x, p.y, p.z) - origin)
-            if distance > 0.05, distance < limit {
-                Diag.log("occluded plane=\(String(format: "%.2f", distance)) target=\(String(format: "%.2f", targetDistance))")
-                return true
+        // ARRaycastQuery.Target is a single enum case, not a mask — ask each
+        // target in turn and keep the nearest surface. .estimatedPlane also
+        // intersects the scene mesh when reconstruction is on, which is what
+        // catches white walls with no features.
+        let targets: [ARRaycastQuery.Target] = [.existingPlaneGeometry, .existingPlaneInfinite, .estimatedPlane]
+        for target in targets {
+            let query = ARRaycastQuery(
+                origin: origin,
+                direction: direction,
+                allowing: target,
+                alignment: .any
+            )
+            for result in session.raycast(query) {
+                let p = result.worldTransform.columns.3
+                let distance = simd_length(SIMD3<Float>(p.x, p.y, p.z) - origin)
+                if distance > 0.05, distance < limit {
+                    Diag.log("occluded plane=\(String(format: "%.2f", distance)) target=\(String(format: "%.2f", targetDistance))")
+                    return true
+                }
             }
         }
 
