@@ -107,3 +107,5 @@ The iPad app replaces all of that with ARKit poses.
 
 Web protocol: tested (16/16). iPad sources: statically reviewed, not compiled in
 this workspace — the included GitHub Actions workflow or a Mac performs the build.
+
+<!-- ci probe 2026-12-12T21:20:01.6543703+04:00 -->
