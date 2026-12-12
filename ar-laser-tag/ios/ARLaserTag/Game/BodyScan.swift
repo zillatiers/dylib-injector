@@ -1,6 +1,7 @@
 import Foundation
 import ARKit
 import Combine
+import UIKit
 import simd
 
 // The body scan. Two modes, same capture path:
@@ -36,6 +37,11 @@ final class BodyScanController: ObservableObject {
     @Published var targetLocked = false
     @Published var targetDistance: Float = 0
 
+    // The real photographs, captured from the live camera during the passes.
+    @Published var frontPhoto: UIImage?
+    @Published var backPhoto: UIImage?
+    @Published var facePhoto: UIImage?
+
     private weak var ar: ARController?
     private weak var game: GameModel?
     private var target: ScanTarget?
@@ -46,6 +52,9 @@ final class BodyScanController: ObservableObject {
     private var cameraForward = SIMD3<Float>(0, 0, -1)
     private var startedAt = Date()
     private var frameTick = 0
+    private var frontCaptured = false
+    private var backCaptured = false
+    private var faceCaptured = false
 
     // Timeline, seconds from start. A paired scan is one continuous orbit
     // instead of a front/back turn.
@@ -70,11 +79,17 @@ final class BodyScanController: ObservableObject {
 
         points.removeAll(keepingCapacity: true)
         frameTick = 0
+        frontCaptured = false
+        backCaptured = false
+        faceCaptured = false
         emit { [weak self] in
             guard let self else { return }
             self.pointCount = 0
             self.progress = 0
             self.sample = nil
+            self.frontPhoto = nil
+            self.backPhoto = nil
+            self.facePhoto = nil
             self.stage = .countdown
             self.targetLocked = false
             self.targetDistance = 0
@@ -120,6 +135,16 @@ final class BodyScanController: ObservableObject {
             }
             if stage == .front || stage == .back {
                 harvest(frame)
+                // Front body + face while the scanner is on their front side,
+                // back body once the orbit carries the camera behind them. The
+                // side check inside capture retries every frame until the
+                // camera is actually where the photo belongs.
+                if elapsed >= countdownSeconds + pairedPassSeconds * 0.25 {
+                    capture(front: true, face: true)
+                }
+                if elapsed >= countdownSeconds + pairedPassSeconds * 0.70 {
+                    capture(back: true)
+                }
                 if elapsed >= countdownSeconds + pairedPassSeconds {
                     finish(cancelled: false)
                     return
@@ -141,6 +166,9 @@ final class BodyScanController: ObservableObject {
                 }
             case .front:
                 harvest(frame)
+                if elapsed >= frontStart + passSeconds * 0.4 {
+                    capture(front: true, face: true)
+                }
                 if elapsed >= turnStart {
                     emit { [weak self] in
                         self?.stage = .turn
@@ -156,6 +184,9 @@ final class BodyScanController: ObservableObject {
                 }
             case .back:
                 harvest(frame)
+                if elapsed >= backStart + passSeconds * 0.4 {
+                    capture(back: true)
+                }
                 if elapsed >= done {
                     finish(cancelled: false)
                     return
@@ -267,6 +298,9 @@ final class BodyScanController: ObservableObject {
 
         if cancelled {
             Diag.log("scan cancel")
+            frontCaptured = false
+            backCaptured = false
+            faceCaptured = false
             emit { [weak self] in
                 guard let self else { return }
                 self.stage = .idle
@@ -274,6 +308,9 @@ final class BodyScanController: ObservableObject {
                 self.progress = 0
                 self.targetLocked = false
                 self.targetDistance = 0
+                self.frontPhoto = nil
+                self.backPhoto = nil
+                self.facePhoto = nil
                 self.message = ""
             }
             points.removeAll()
@@ -304,6 +341,80 @@ final class BodyScanController: ObservableObject {
             }
             Diag.log("scan empty target=\(name) pts=\(points.count)")
         }
+    }
+
+    // MARK: photos
+
+    // Screen-space crops of the silhouette guide in the landscape layout: the
+    // body fills the middle third of the screen, the head sits in the top
+    // fifth. Margins are generous — the person stands inside the outline, not
+    // exactly filling it.
+    private static let bodyRect = CGRect(x: 0.34, y: 0.12, width: 0.32, height: 0.78)
+    private static let faceRect = CGRect(x: 0.40, y: 0.16, width: 0.20, height: 0.22)
+
+    // One live-frame snapshot, cropped into whichever photos are still missing.
+    // The crop happens on the AR thread; the images are published on main.
+    private func capture(front: Bool = false, back: Bool = false, face: Bool = false) {
+        let wantsFront = front && !frontCaptured
+        let wantsBack = back && !backCaptured
+        let wantsFace = face && !faceCaptured
+        guard wantsFront || wantsBack || wantsFace else { return }
+
+        // Paired scan: file a front photo only from the target's front side,
+        // a back photo only from behind. If the camera is on the wrong side,
+        // skip this frame; the caller retries every frame during the window.
+        var side: Float?
+        if paired, let game, let id = target?.id, let pose = game.livePose(id, maxAge: 2.0) {
+            let device = SIMD3<Float>(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
+            var facing = SIMD3<Float>(-pose.columns.2.x, 0, -pose.columns.2.z)
+            if simd_length(facing) < 0.001 { facing = SIMD3<Float>(0, 0, -1) }
+            facing = simd_normalize(facing)
+            let toCamera = cameraOrigin - device
+            let flat = SIMD3<Float>(toCamera.x, 0, toCamera.z)
+            if simd_length(flat) > 0.1 {
+                side = simd_dot(simd_normalize(flat), facing)
+            }
+        }
+        let allowFront = side.map { $0 > 0.05 } ?? true
+        let allowBack = side.map { $0 < -0.05 } ?? true
+
+        let takeFront = wantsFront && allowFront
+        let takeBack = wantsBack && allowBack
+        let takeFace = wantsFace && allowFront
+        guard takeFront || takeBack || takeFace else { return }
+
+        guard let image = ar?.snapshot() else { return }
+
+        if takeFront, let crop = crop(image, Self.bodyRect) {
+            frontCaptured = true
+            emit { [weak self] in self?.frontPhoto = crop }
+            Diag.log("photo front captured")
+        }
+        if takeBack, let crop = crop(image, Self.bodyRect) {
+            backCaptured = true
+            emit { [weak self] in self?.backPhoto = crop }
+            Diag.log("photo back captured")
+        }
+        if takeFace, let crop = crop(image, Self.faceRect) {
+            faceCaptured = true
+            emit { [weak self] in self?.facePhoto = crop }
+            Diag.log("photo face captured")
+        }
+    }
+
+    private func crop(_ image: UIImage, _ normalized: CGRect) -> UIImage? {
+        guard let cg = image.cgImage else { return nil }
+        let width = CGFloat(cg.width)
+        let height = CGFloat(cg.height)
+        let rect = CGRect(
+            x: normalized.minX * width,
+            y: normalized.minY * height,
+            width: normalized.width * width,
+            height: normalized.height * height
+        ).integral
+        guard rect.width > 8, rect.height > 8,
+              let cropped = cg.cropping(to: rect) else { return nil }
+        return UIImage(cgImage: cropped, scale: image.scale, orientation: image.imageOrientation)
     }
 
     // Self-scan only: keep the nearest dense cluster, since the person stands

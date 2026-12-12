@@ -18,16 +18,17 @@ struct BodyProfile: Codable, Equatable {
 
     // MARK: geometry
 
-    var halfWidth: Float { max(0.13, shoulderWidth * 0.5) }
-    var halfDepth: Float { max(0.08, chestDepth * 0.5) }
-    var halfHeight: Float { max(0.20, height * 0.21) }
+    var halfWidth: Float { max(0.20, shoulderWidth * 0.5) }
+    var halfDepth: Float { max(0.12, chestDepth * 0.5) }
+    var halfHeight: Float { max(0.30, height * 0.22) }
 
     // How far the body sits behind the device, and how far the chest centre
-    // sits below it. The iPad is held out in front, so the torso trails behind.
-    static let bodyBack: Float = 0.24
-    static let chestDrop: Float = 0.06
-    static let headRadius: Float = 0.12
-    static let headLift: Float = 0.90   // fraction of head radius above the torso top
+    // sits below it. Small offsets: in play the iPad is held in the hands in
+    // front of the chest, and the box must overlap the person, not float a
+    // forearm's length away from them.
+    static let bodyBack: Float = 0.12
+    static let chestDrop: Float = 0.04
+    static let headRadius: Float = 0.14
 
     // MARK: tolerance
 

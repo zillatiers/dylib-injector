@@ -26,6 +26,9 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
     private var cancellables = Set<AnyCancellable>()
     private var rigBuilt = false
     private var loggedPlayingFrame = false
+    // One line per target per session: the geometry a shot is actually tested
+    // against. If a game still feels off, the log says which body was used.
+    private var loggedProfiles = Set<String>()
 
     // The body scan taps every frame while it is open; nil the rest of the time.
     var onFrame: ((ARFrame) -> Void)?
@@ -71,10 +74,20 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
         view.session.delegate = self
 
         let config = ARWorldTrackingConfiguration()
-        config.planeDetection = [.horizontal]
+        // Walls are vertical. Horizontal-only detection is why shots passed
+        // straight through them. Add vertical planes, and switch on the LiDAR
+        // mesh and depth buffer where the device has one (iPad Pro); the mini
+        // has no LiDAR and falls back to planes + feature points.
+        config.planeDetection = [.horizontal, .vertical]
         config.environmentTexturing = .automatic
         config.worldAlignment = .gravity
         config.isCollaborationEnabled = true
+        if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
+            config.sceneReconstruction = .mesh
+        }
+        if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
+            config.frameSemantics.insert(.sceneDepth)
+        }
         view.session.run(config, options: [.resetTracking, .removeExistingAnchors])
 
         sceneView = view
@@ -83,6 +96,18 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
 
     func stop() {
         sceneView?.session.pause()
+    }
+
+    // A rendered frame of the live AR view, camera feed included. The body
+    // scan calls this a handful of times per pass to keep a real photograph of
+    // the player, not just numbers. Must run on the main thread; the AR
+    // delegate hops here synchronously (a few tens of ms, three times a scan).
+    func snapshot() -> UIImage? {
+        guard let sceneView else { return nil }
+        if Thread.isMainThread { return sceneView.snapshot() }
+        var image: UIImage?
+        DispatchQueue.main.sync { image = sceneView.snapshot() }
+        return image
     }
 
     // MARK: - ARSessionDelegate
@@ -299,6 +324,9 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
         for entry in game.roster where entry.team != team && entry.id != game.myID {
             guard let targetPose = game.livePose(entry.id), game.isAlive(entry.id) else { continue }
             let profile = game.bodyProfile(for: entry.id)
+            if loggedProfiles.insert(entry.id).inserted {
+                Diag.log("hit profile \(entry.name) scanned=\(profile.scanned) w=\(profile.shoulderWidth) d=\(profile.chestDepth) h=\(profile.height)")
+            }
             guard let along = bodyIntersection(
                 origin: origin,
                 direction: dir,
@@ -320,9 +348,10 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
         return hit
     }
 
-    // Ray against the player's actual body: a torso box under the device and a
-    // head sphere above it. A shot that does not pass through that volume is a
-    // miss, no matter how close it passes to the iPad.
+    // Ray against the player's real body. Three volumes anchored to their
+    // device pose: a torso box, a hip/leg box under it, and a head sphere on
+    // top. A shot that misses all three is a miss — no invisible sphere around
+    // the other iPad, and no free hits on empty air.
     private func bodyIntersection(
         origin: SIMD3<Float>,
         direction: SIMD3<Float>,
@@ -338,15 +367,18 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
         let up = SIMD3<Float>(0, 1, 0)
         let right = simd_normalize(simd_cross(up, facing))
 
+        // The iPad rides in front of the chest. The torso box sits just behind
+        // and below it — close enough to overlap the person even when the arms
+        // are extended, instead of floating a forearm's length off the body.
         let device = position(pose)
         let chestCenter = device
             - facing * BodyProfile.bodyBack
             - up * BodyProfile.chestDrop
 
-        let extents = SIMD3<Float>(
-            profile.halfWidth * scale,
+        let torsoExtents = SIMD3<Float>(
+            max(profile.halfWidth, 0.20) * scale,
             profile.halfHeight,
-            profile.halfDepth * scale
+            max(profile.halfDepth, 0.12) * scale
         )
 
         var nearest: Float?
@@ -358,12 +390,35 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
             right: right,
             up: up,
             forward: facing,
-            extents: extents
+            extents: torsoExtents
         ), t > 0 {
             nearest = t
         }
 
-        let headCenter = chestCenter + up * (profile.halfHeight + BodyProfile.headRadius * BodyProfile.headLift)
+        // Hips and thighs: a second box under the torso so leg shots register,
+        // sized without the hip-fire forgiveness so aiming at the floor beside
+        // someone's feet does not.
+        let hipCenter = chestCenter - up * (profile.halfHeight * 1.55)
+        let hipExtents = SIMD3<Float>(
+            max(profile.halfWidth, 0.20) * 0.85,
+            profile.halfHeight * 0.95,
+            max(profile.halfDepth, 0.12) * 0.85
+        )
+        if let t = boxEntry(
+            origin: origin,
+            direction: direction,
+            center: hipCenter,
+            right: right,
+            up: up,
+            forward: facing,
+            extents: hipExtents
+        ), t > 0 {
+            nearest = min(nearest ?? t, t)
+        }
+
+        // Head sphere sits on the shoulders, not a head-height above them.
+        let headCenter = chestCenter
+            + up * (profile.halfHeight + BodyProfile.headRadius * 0.8)
         if let t = sphereEntry(
             origin: origin,
             direction: direction,
@@ -431,23 +486,210 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
         return far > 0 ? far : nil
     }
 
+    // A wall between the muzzle and the target cancels the shot. Three
+    // independent signals, strongest first:
+    //   1. LiDAR depth at the aim point — the shot runs down the camera axis,
+    //      so the centre of the depth map is the first real surface in its path.
+    //   2. ARKit raycast against detected planes, horizontal and vertical.
+    //   3. A triangle test against the LiDAR scene mesh, when the device has one.
+    // A legacy hit test with feature points covers the non-LiDAR mini. The
+    // margin absorbs the target's own body depth, so a wall right behind them
+    // never turns a legal hit into a block.
     private func isBlocked(from origin: SIMD3<Float>, direction: SIMD3<Float>, targetDistance: Float) -> Bool {
         guard let session = sceneView?.session else { return false }
-        let query = ARRaycastQuery(
-            origin: origin,
-            direction: direction,
-            allowing: .estimatedPlane,
-            alignment: .any
-        )
-        let results = session.raycast(query)
-        if let nearest = results.first {
-            let p = nearest.worldTransform.columns.3
-            let point = SIMD3<Float>(p.x, p.y, p.z)
-            if simd_length(point - origin) < targetDistance - 0.4 {
+        let margin: Float = 0.30
+        let limit = targetDistance - margin
+        guard limit > 0.2 else { return false }
+
+        if let frame = session.currentFrame, let depth = frame.sceneDepth {
+            let surface = centerDepth(depth.depthMap)
+            if surface > 0.05, surface < limit {
+                Diag.log("occluded depth=\(String(format: "%.2f", surface)) target=\(String(format: "%.2f", targetDistance))")
                 return true
             }
         }
+
+        let query = ARRaycastQuery(
+            origin: origin,
+            direction: direction,
+            allowing: [.existingPlaneGeometry, .existingPlaneInfinite, .estimatedPlane],
+            alignment: .any
+        )
+        for result in session.raycast(query) {
+            let p = result.worldTransform.columns.3
+            let distance = simd_length(SIMD3<Float>(p.x, p.y, p.z) - origin)
+            if distance > 0.05, distance < limit {
+                Diag.log("occluded plane=\(String(format: "%.2f", distance)) target=\(String(format: "%.2f", targetDistance))")
+                return true
+            }
+        }
+
+        if let view = sceneView {
+            let points = view.hitTest(
+                view.center,
+                types: [.existingPlaneUsingGeometry, .estimatedVerticalPlane, .estimatedHorizontalPlane, .featurePoint]
+            )
+            for result in points {
+                let p = result.worldTransform.columns.3
+                let distance = simd_length(SIMD3<Float>(p.x, p.y, p.z) - origin)
+                if distance > 0.05, distance < limit {
+                    Diag.log("occluded feature=\(String(format: "%.2f", distance)) target=\(String(format: "%.2f", targetDistance))")
+                    return true
+                }
+            }
+        }
+
+        if let frame = session.currentFrame,
+           let meshDistance = meshHit(frame: frame, origin: origin, direction: direction, maxDistance: limit),
+           meshDistance < limit {
+            Diag.log("occluded mesh=\(String(format: "%.2f", meshDistance)) target=\(String(format: "%.2f", targetDistance))")
+            return true
+        }
+
         return false
+    }
+
+    // Median of a small patch at the depth-map centre. Single texels drop out
+    // on reflective surfaces; the median rejects those and the invalid zeros.
+    private func centerDepth(_ map: CVPixelBuffer) -> Float {
+        CVPixelBufferLockBaseAddress(map, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(map, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(map) else { return 0 }
+
+        let width = CVPixelBufferGetWidth(map)
+        let height = CVPixelBufferGetHeight(map)
+        let stride = CVPixelBufferGetBytesPerRow(map)
+        let cx = width / 2
+        let cy = height / 2
+
+        var samples: [Float] = []
+        samples.reserveCapacity(25)
+        for dy in -2...2 {
+            for dx in -2...2 {
+                let x = cx + dx
+                let y = cy + dy
+                guard x >= 0, x < width, y >= 0, y < height else { continue }
+                let value = base
+                    .advanced(by: y * stride + x * MemoryLayout<Float>.size)
+                    .assumingMemoryBound(to: Float.self)
+                    .pointee
+                if value.isFinite, value > 0.05, value < 20 {
+                    samples.append(value)
+                }
+            }
+        }
+        guard !samples.isEmpty else { return 0 }
+        samples.sort()
+        return samples[samples.count / 2]
+    }
+
+    // Ray against the LiDAR reconstruction mesh. Walks every triangle, but a
+    // cheap distance-from-ray reject kills almost all of them before the full
+    // intersection test, so a shot stays well under a millisecond.
+    private func meshHit(
+        frame: ARFrame,
+        origin: SIMD3<Float>,
+        direction: SIMD3<Float>,
+        maxDistance: Float
+    ) -> Float? {
+        var nearest = maxDistance
+        var found = false
+
+        for anchor in frame.anchors {
+            guard let mesh = anchor as? ARMeshAnchor else { continue }
+            let center = position(mesh.transform)
+            if simd_length(center - origin) > maxDistance + 3 { continue }
+
+            let geometry = mesh.geometry
+            let vertexSource = geometry.vertices
+            let faceElement = geometry.faces
+            // ARGeometryElement.count is the number of primitives (triangles),
+            // not the index count. The buffer holds count * 3 indices.
+            let indexCount = faceElement.count * faceElement.indexCountPerPrimitive
+            guard indexCount >= 3 else { continue }
+
+            let inv = simd_inverse(mesh.transform)
+            let localOrigin4 = inv * SIMD4<Float>(origin, 1)
+            let localDir4 = inv * SIMD4<Float>(direction, 0)
+            let localOrigin = SIMD3<Float>(localOrigin4.x, localOrigin4.y, localOrigin4.z)
+            let localDir = SIMD3<Float>(localDir4.x, localDir4.y, localDir4.z)
+
+            let vertexBase = vertexSource.buffer.contents()
+                .advanced(by: vertexSource.offset)
+            let vertexCount = vertexSource.count
+            let vertexStride = vertexSource.stride
+
+            let indexBase = faceElement.buffer.contents()
+            let bytesPerIndex = faceElement.bytesPerIndex
+            let indexLimit = indexCount * bytesPerIndex
+
+            func vertex(_ index: Int) -> SIMD3<Float>? {
+                guard index >= 0, index < vertexCount else { return nil }
+                let p = vertexBase.advanced(by: index * vertexStride)
+                    .assumingMemoryBound(to: Float.self)
+                return SIMD3<Float>(p[0], p[1], p[2])
+            }
+
+            var i = 0
+            while i + 2 < indexCount {
+                let offset = i * bytesPerIndex
+                guard offset + 3 * bytesPerIndex <= indexLimit else { break }
+
+                let i0: Int
+                let i1: Int
+                let i2: Int
+                if bytesPerIndex == 4 {
+                    let p = indexBase.advanced(by: offset).assumingMemoryBound(to: UInt32.self)
+                    i0 = Int(p[0]); i1 = Int(p[1]); i2 = Int(p[2])
+                } else {
+                    let p = indexBase.advanced(by: offset).assumingMemoryBound(to: UInt16.self)
+                    i0 = Int(p[0]); i1 = Int(p[1]); i2 = Int(p[2])
+                }
+                i += 3
+
+                guard let a = vertex(i0), let b = vertex(i1), let c = vertex(i2) else { continue }
+
+                let centroid = (a + b + c) / 3
+                let rel = centroid - localOrigin
+                let along = simd_dot(rel, localDir)
+                if along < 0.05 || along > nearest + 0.6 { continue }
+                let perpendicular = simd_length(rel - localDir * along)
+                if perpendicular > 0.9 { continue }
+
+                if let t = rayTriangle(localOrigin, localDir, a, b, c), t > 0.05, t < nearest {
+                    nearest = t
+                    found = true
+                }
+            }
+        }
+
+        return found ? nearest : nil
+    }
+
+    // Möller–Trumbore, no back-face culling: a wall is a wall from both sides.
+    private func rayTriangle(
+        _ origin: SIMD3<Float>,
+        _ direction: SIMD3<Float>,
+        _ a: SIMD3<Float>,
+        _ b: SIMD3<Float>,
+        _ c: SIMD3<Float>
+    ) -> Float? {
+        let edge1 = b - a
+        let edge2 = c - a
+        let pvec = simd_cross(direction, edge2)
+        let determinant = simd_dot(edge1, pvec)
+        if abs(determinant) < 1e-6 { return nil }
+        let invDet = 1 / determinant
+
+        let tvec = origin - a
+        let u = simd_dot(tvec, pvec) * invDet
+        if u < 0 || u > 1 { return nil }
+
+        let qvec = simd_cross(tvec, edge1)
+        let v = simd_dot(direction, qvec) * invDet
+        if v < 0 || u + v > 1 { return nil }
+
+        return simd_dot(edge2, qvec) * invDet
     }
 
     private func position(_ m: simd_float4x4) -> SIMD3<Float> {

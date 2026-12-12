@@ -38,6 +38,10 @@ struct NetMessage: Codable {
     var scores: [ScoreEntry]? = nil
     // Body volume this peer wants shots resolved against.
     var body: BodyProfile? = nil
+    // Real captured photos of a player, one message per kind: "front",
+    // "back", "face". JPEG, already downscaled for the wire.
+    var photoKind: String? = nil
+    var photo: Data? = nil
 
     init(t: String) {
         self.t = t

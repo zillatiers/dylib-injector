@@ -298,14 +298,20 @@ struct LobbyView: View {
             Spacer(minLength: 0)
 
             if game.isHost {
+                if !game.teamsReady {
+                    Text("Both sides need a different colour before the match can start — tap a player's team chip to move them.")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(Theme.warn)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 Button {
                     game.startMatch()
                 } label: {
                     primaryLabel("Start match", icon: "play.fill")
                 }
                 .buttonStyle(.plain)
-                .disabled(game.roster.isEmpty)
-                .opacity(game.roster.isEmpty ? 0.4 : 1)
+                .disabled(game.roster.isEmpty || !game.teamsReady)
+                .opacity(game.roster.isEmpty || !game.teamsReady ? 0.4 : 1)
             }
 
             if game.isHost || game.isBrowsing || !game.roster.isEmpty {
@@ -323,11 +329,15 @@ struct LobbyView: View {
     }
 
     private func rosterRow(_ entry: RosterEntry) -> some View {
+        // Touch the revision so a photo arriving from a scan (local or peer)
+        // refreshes the thumbnail without a manual reload.
+        _ = game.photoRevision
         let scanned = game.hasBody(for: entry.id)
+        let face = BodyPhotoStore.load(.face, for: entry.id)
+        let photos = BodyPhotoStore.count(for: entry.id)
+
         return HStack(spacing: 10) {
-            Circle()
-                .fill(Theme.teamColor(entry.team))
-                .frame(width: 10, height: 10)
+            avatar(entry: entry, face: face)
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
@@ -353,6 +363,14 @@ struct LobbyView: View {
                     Text(scanned ? "body scanned" : "body not scanned")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundColor(scanned ? Theme.accent : Theme.dim)
+                    if photos > 0 {
+                        Text("·")
+                            .font(.system(size: 10))
+                            .foregroundColor(Theme.dim)
+                        Text("\(photos) photo\(photos == 1 ? "" : "s")")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(Theme.dim)
+                    }
                 }
             }
 
@@ -398,6 +416,27 @@ struct LobbyView: View {
         .padding(11)
         .background(Color.white.opacity(0.05))
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private func avatar(entry: RosterEntry, face: UIImage?) -> some View {
+        ZStack {
+            if let face {
+                Image(uiImage: face)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                Circle()
+                    .fill(Theme.teamColor(entry.team))
+                    .frame(width: 12, height: 12)
+            }
+        }
+        .frame(width: 38, height: 38)
+        .clipped()
+        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .stroke(Theme.teamColor(entry.team).opacity(0.9), lineWidth: 2)
+        )
     }
 
     private func tinyBadge(_ text: String, color: Color) -> some View {

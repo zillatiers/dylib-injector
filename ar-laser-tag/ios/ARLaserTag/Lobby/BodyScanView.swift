@@ -177,6 +177,9 @@ struct BodyScanOverlay: View {
                     Text("shoulders × chest depth · height \(String(format: "%.2f", sample.height)) m")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundColor(Theme.dim)
+
+                    photoStrip
+                        .padding(.top, 4)
                 } else {
                     Text(scanner.message)
                         .font(.system(size: 14, weight: .semibold))
@@ -208,6 +211,46 @@ struct BodyScanOverlay: View {
         .frame(height: 8)
     }
 
+    // The three real photos from the passes. Missing ones show a camera icon,
+    // so a partial scan is honest about what it captured instead of pretending.
+    private var photoStrip: some View {
+        HStack(spacing: 10) {
+            photoCell(.front, scanner.frontPhoto)
+            photoCell(.back, scanner.backPhoto)
+            photoCell(.face, scanner.facePhoto)
+        }
+    }
+
+    private func photoCell(_ kind: BodyPhotoKind, _ image: UIImage?) -> some View {
+        VStack(spacing: 6) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color.white.opacity(0.06))
+                if let image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 92, height: 112)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                } else {
+                    Image(systemName: "camera.metering.unknown")
+                        .font(.system(size: 20))
+                        .foregroundColor(Theme.dim)
+                }
+            }
+            .frame(width: 92, height: 112)
+            .clipped()
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(Theme.stroke, lineWidth: 1)
+            )
+            Text(kind.label)
+                .font(.system(size: 9, weight: .heavy))
+                .tracking(1.4)
+                .foregroundColor(image == nil ? Theme.dim.opacity(0.6) : Theme.dim)
+        }
+    }
+
     private var controls: some View {
         HStack(spacing: 12) {
             switch scanner.stage {
@@ -232,7 +275,11 @@ struct BodyScanOverlay: View {
                     Button {
                         guard !saved else { return }
                         saved = true
-                        game.saveBody(sample, for: target.id)
+                        var photos: [BodyPhotoKind: UIImage] = [:]
+                        if let image = scanner.frontPhoto { photos[.front] = image }
+                        if let image = scanner.backPhoto { photos[.back] = image }
+                        if let image = scanner.facePhoto { photos[.face] = image }
+                        game.saveBody(sample, for: target.id, photos: photos)
                         game.endScan()
                     } label: {
                         primaryLabel("SAVE FOR \(target.name.uppercased())", icon: "checkmark")

@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 import Combine
 import MultipeerConnectivity
 import simd
@@ -39,7 +40,17 @@ final class GameModel: ObservableObject {
 
     @Published var phase: GamePhase = .lobby
     @Published var roster: [RosterEntry] = []
-    @Published var myID = UUID().uuidString
+    // Stable per install, so body scans and photos keyed by player id survive a
+    // relaunch. A fresh UUID every launch would orphan every stored photo.
+    @Published var myID: String = {
+        let key = "playerID.v1"
+        if let saved = UserDefaults.standard.string(forKey: key), !saved.isEmpty {
+            return saved
+        }
+        let fresh = UUID().uuidString
+        UserDefaults.standard.set(fresh, forKey: key)
+        return fresh
+    }()
     @Published var myName = "player"
     @Published var isHost = false
     @Published var isBrowsing = false
@@ -77,6 +88,9 @@ final class GameModel: ObservableObject {
     // against the scanned shape, never against a sphere around the other iPad.
     @Published var myBody = BodyProfile.load()
     @Published var bodyProfiles: [String: BodyProfile] = [:]
+    // Bumped whenever a photo lands on disk (own capture or a peer's upload).
+    // Views read it so roster thumbnails refresh without polling the filesystem.
+    @Published var photoRevision = 0
 
     // Scan overlay routing: non-nil means the camera-visible scan screen is up.
     @Published var scanTarget: ScanTarget?
@@ -207,6 +221,13 @@ final class GameModel: ObservableObject {
 
     func startMatch() {
         guard isHost else { return }
+        // Two players on the same colour are teammates: every shot is filtered
+        // out and the match silently does nothing. Refuse to start until both
+        // sides exist.
+        guard teamsReady else {
+            Diag.log("match start blocked teams=\(Set(roster.map { $0.team }).count) roster=\(roster.count)")
+            return
+        }
         Diag.log("match start roster=\(roster.count) peers=\(connectivity.connectedPeers.count)")
         scanTarget = nil
         publishBody()
@@ -331,7 +352,14 @@ final class GameModel: ObservableObject {
                 roster[index].name = name
                 if let team = m.team { roster[index].team = team == 0 ? 0 : 1 }
             } else {
-                let team = (m.team.map { $0 == 0 ? 0 : 1 }) ?? (roster.count % 2)
+                var team = (m.team.map { $0 == 0 ? 0 : 1 }) ?? (roster.count % 2)
+                // Keep the match playable by default: if the joiner picked the
+                // same colour as everyone already here, flip them. Two blues
+                // cannot damage each other, which reads as "nothing happens".
+                if !roster.isEmpty, roster.allSatisfy({ $0.team == team }) {
+                    team = 1 - team
+                    Diag.log("team auto-balance id=\(name) -> \(team)")
+                }
                 roster.append(RosterEntry(id: id, name: name, team: team, isHost: false))
             }
             broadcastRoster()
@@ -345,7 +373,18 @@ final class GameModel: ObservableObject {
         case "roster":
             if let players = m.players, !isHost {
                 roster = players
-                if !roster.contains(where: { $0.id == myID }) { sendHello() }
+                if let mine = players.first(where: { $0.id == myID }) {
+                    // The host owns the roster, including the auto-balance
+                    // flip. Mirror the assignment so the local picker and the
+                    // in-game team chip never disagree with the damage rules.
+                    if mine.team != teamChoice {
+                        teamChoice = mine.team
+                        UserDefaults.standard.set(mine.team, forKey: Self.teamStoreKey)
+                        Diag.log("team synced from host \(mine.team)")
+                    }
+                } else {
+                    sendHello()
+                }
             }
 
         case "body":
@@ -359,6 +398,16 @@ final class GameModel: ObservableObject {
                     body.save()
                 }
             }
+
+        case "photo":
+            // Real captured photo for `m.id`: front, back or face. The sender
+            // already stored its own copy; everyone else files the thumbnail.
+            guard let id = m.id,
+                  let kindRaw = m.photoKind,
+                  let kind = BodyPhotoKind(rawValue: kindRaw),
+                  let data = m.photo else { return }
+            BodyPhotoStore.save(data: data, kind: kind, for: id)
+            photoRevision += 1
 
         case "start":
             if !isHost {
@@ -632,8 +681,9 @@ final class GameModel: ObservableObject {
 
     // A measured volume is stored against the player it belongs to, not against
     // the device that did the measuring. Scanning Zuo from your iPad updates
-    // Zuo's hit box on every device.
-    func saveBody(_ profile: BodyProfile, for id: String) {
+    // Zuo's hit box on every device. Photos ride along the same way: full size
+    // on the capturing device, thumbnail on everyone else.
+    func saveBody(_ profile: BodyProfile, for id: String, photos: [BodyPhotoKind: UIImage] = [:]) {
         var body = profile
         body.scanned = true
         if id == myID {
@@ -642,7 +692,21 @@ final class GameModel: ObservableObject {
         } else {
             bodyProfiles[id] = body
         }
-        Diag.log("body saved for=\(id) self=\(id == myID) w=\(body.shoulderWidth) d=\(body.chestDepth) h=\(body.height)")
+        Diag.log("body saved for=\(id) self=\(id == myID) w=\(body.shoulderWidth) d=\(body.chestDepth) h=\(body.height) photos=\(photos.count)")
+
+        if !photos.isEmpty {
+            photoRevision += 1
+        }
+        for (kind, image) in photos {
+            BodyPhotoStore.save(image, kind: kind, for: id)
+            guard let data = BodyPhotoStore.jpegData(image, maxSide: 480, quality: 0.5) else { continue }
+            var msg = NetMessage(t: "photo")
+            msg.id = id
+            msg.photoKind = kind.rawValue
+            msg.photo = data
+            connectivity.send(msg)
+        }
+
         var msg = NetMessage(t: "body")
         msg.id = id
         msg.body = body
@@ -650,6 +714,13 @@ final class GameModel: ObservableObject {
     }
 
     // MARK: - teams
+
+    // A match needs two sides. One player alone can start; two or more players
+    // must not all share a colour, or every shot between them is a teammate
+    // filter and nothing ever lands.
+    var teamsReady: Bool {
+        roster.count < 2 || Set(roster.map { $0.team }).count >= 2
+    }
 
     func chooseTeam(_ team: Int) {
         let t = team == 0 ? 0 : 1
