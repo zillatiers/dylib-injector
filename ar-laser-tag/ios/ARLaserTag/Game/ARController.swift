@@ -147,16 +147,25 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
               Date().timeIntervalSince(lastMapSent) > 2,
               let session = sceneView?.session,
               let frame = session.currentFrame,
-              frame.worldMappingStatus == .mapped || frame.worldMappingStatus == .extending,
-              let map = frame.worldMap,
-              let data = (try? NSKeyedArchiver.archivedData(withRootObject: map, requiringSecureCoding: true))
-                  ?? (try? NSKeyedArchiver.archivedData(withRootObject: map, requiringSecureCoding: false))
+              frame.worldMappingStatus == .mapped || frame.worldMappingStatus == .extending
         else { return }
         lastMapSent = Date()
         lastMapPeerCount = peerCount
         sentMapThisMatch = true
         mapsSent += 1
-        game.connectivity.sendWorldMap(data)
+
+        // Only ARSession can mint a world map; the frame exposes status, not
+        // the map itself. Async on an arbitrary queue, so hop back to main.
+        let connectivity = game.connectivity
+        session.getCurrentWorldMap { map, _ in
+            guard let map else { return }
+            guard let data = (try? NSKeyedArchiver.archivedData(withRootObject: map, requiringSecureCoding: true))
+                    ?? (try? NSKeyedArchiver.archivedData(withRootObject: map, requiringSecureCoding: false))
+            else { return }
+            DispatchQueue.main.async {
+                connectivity.sendWorldMap(data)
+            }
+        }
     }
 
     // Guest side: run the session from the host's map. Relocalization puts the
