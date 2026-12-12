@@ -1,6 +1,7 @@
 import ARKit
 import SceneKit
 import SwiftUI
+import UIKit
 import Combine
 import simd
 
@@ -92,7 +93,7 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
         }
     }
 
-    func session(_ session: ARSession, didOutputCollaborationData data: ARCollaborationData) {
+    func session(_ session: ARSession, didOutputCollaborationData data: ARSession.CollaborationData) {
         guard let game, game.phase == .playing else { return }
         let archived = (try? NSKeyedArchiver.archivedData(withRootObject: data, requiringSecureCoding: true))
             ?? (try? NSKeyedArchiver.archivedData(withRootObject: data, requiringSecureCoding: false))
@@ -103,10 +104,10 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
     private func applyCollaboration(_ archived: Data) {
         guard let sceneView else { return }
         guard let data = try? NSKeyedUnarchiver.unarchivedObject(
-            ofClass: ARCollaborationData.self,
+            ofClass: ARSession.CollaborationData.self,
             from: archived
         ) else { return }
-        try? sceneView.session.setCollaborationData(data)
+        sceneView.session.update(with: data)
     }
 
     // MARK: - rig
@@ -300,8 +301,12 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
             alignment: .any
         )
         let results = session.raycast(query)
-        if let nearest = results.first, nearest.distance < targetDistance - 0.4 {
-            return true
+        if let nearest = results.first {
+            let p = nearest.worldTransform.columns.3
+            let point = SIMD3<Float>(p.x, p.y, p.z)
+            if simd_length(point - origin) < targetDistance - 0.4 {
+                return true
+            }
         }
         return false
     }

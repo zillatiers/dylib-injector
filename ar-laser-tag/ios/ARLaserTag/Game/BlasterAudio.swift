@@ -39,7 +39,7 @@ final class BlasterAudio {
     func tag() { tone(start: 1300, end: 700, duration: 0.14, gain: 0.36) }
 
     private func tone(start: Double, end: Double, duration: Double, gain: Float) {
-        start()
+        self.start()
         guard ready else { return }
         let frames = AVAudioFrameCount(format.sampleRate * duration)
         guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames) else { return }
