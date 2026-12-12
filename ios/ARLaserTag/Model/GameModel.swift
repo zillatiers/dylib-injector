@@ -1,0 +1,545 @@
+import Foundation
+import Combine
+import MultipeerConnectivity
+import simd
+
+enum GamePhase: Equatable {
+    case lobby
+    case playing
+    case ended
+}
+
+struct FeedItem: Identifiable {
+    let id = UUID()
+    let text: String
+    let mine: Bool
+}
+
+// Every screen talks to this object. Host is authoritative for damage; clients
+// ask, host validates, everyone gets the same hitResult.
+final class GameModel: ObservableObject {
+    static let magSize = 18
+    static let maxHP = 100
+    static let respawnSeconds: Double = 4
+    static let matchSeconds: Double = 300
+    static let baseDamage: Double = 34
+    static let maxRange: Double = 80
+    static let fullDamageRange: Double = 15
+    static let maxHitDistance: Double = 70
+    // Host validation floor sits under the client's fastest trigger interval
+    // (0.11 s hip / 0.16 s aim) so legitimate quick shots are never dropped.
+    static let fireCooldown: Double = 0.09
+
+    @Published var phase: GamePhase = .lobby
+    @Published var roster: [RosterEntry] = []
+    @Published var myID = UUID().uuidString
+    @Published var myName = "player"
+    @Published var isHost = false
+    @Published var isBrowsing = false
+    @Published var isAdvertising = false
+
+    // lobby mirrors
+    @Published var discovered: [DiscoveredGame] = []
+    @Published var connectedCount = 0
+
+    // match state
+    @Published var ammo = GameModel.magSize
+    @Published var reloading = false
+    @Published var hp = GameModel.maxHP
+    @Published var alive = true
+    @Published var kills = 0
+    @Published var deaths = 0
+    @Published var remaining: Double = GameModel.matchSeconds
+    @Published var feed: [FeedItem] = []
+    @Published var scores: [ScoreEntry] = []
+    @Published var aiming = false
+
+    // transient hud signals
+    @Published var damageFlash = false
+    @Published var hitMarkerCounter = 0
+    @Published var killToast: String? = nil
+    @Published var reloadPrompt = false
+
+    // AR sync
+    @Published var poses: [String: simd_float4x4] = [:]
+
+    let connectivity = Connectivity()
+
+    // host-only bookkeeping
+    private var hpFor: [String: Int] = [:]
+    private var killsFor: [String: Int] = [:]
+    private var deathsFor: [String: Int] = [:]
+    private var deadUntil: [String: Date] = [:]
+    private var lastShotAt: [String: Date] = [:]
+    private var peerToPlayer: [String: String] = [:]
+    private var hostTimer: Timer?
+    private var cancellables = Set<AnyCancellable>()
+    private var deliberateLeave = false
+
+    var onCollabData: ((Data) -> Void)?
+
+    init() {
+        connectivity.onMessage = { [weak self] msg, peerName in
+            self?.handle(msg, fromPeer: peerName)
+        }
+        connectivity.onPeersChanged = { [weak self] in
+            self?.handlePeersChanged()
+        }
+        connectivity.onConnectedToHost = { [weak self] in
+            self?.sendHello()
+        }
+        connectivity.onCollaborationData = { [weak self] data in
+            self?.onCollabData?(data)
+        }
+        connectivity.$discovered
+            .receive(on: RunLoop.main)
+            .assign(to: &$discovered)
+        connectivity.$isBrowsing
+            .receive(on: RunLoop.main)
+            .assign(to: &$isBrowsing)
+        connectivity.$isAdvertising
+            .receive(on: RunLoop.main)
+            .assign(to: &$isAdvertising)
+        connectivity.$connectedPeers
+            .receive(on: RunLoop.main)
+            .sink { [weak self] peers in
+                self?.connectedCount = peers.count
+                self?.handlePeersChanged()
+            }
+            .store(in: &cancellables)
+    }
+
+    // MARK: - lobby actions
+
+    func hostGame(named name: String) {
+        myName = clean(name)
+        isHost = true
+        deliberateLeave = false
+        roster = [RosterEntry(id: myID, name: myName, team: 0, isHost: true)]
+        connectivity.start(displayName: myName, hosting: true)
+    }
+
+    func browse(named name: String) {
+        myName = clean(name)
+        isHost = false
+        deliberateLeave = false
+        roster = []
+        connectivity.start(displayName: myName, hosting: false)
+    }
+
+    func join(_ game: DiscoveredGame) {
+        isHost = false
+        connectivity.join(game)
+    }
+
+    func leaveAll() {
+        deliberateLeave = true
+        connectivity.stopAll()
+        hostTimer?.invalidate()
+        hostTimer = nil
+        isHost = false
+        phase = .lobby
+        roster = []
+        poses = [:]
+        hpFor = [:]
+        killsFor = [:]
+        deathsFor = [:]
+        deadUntil = [:]
+        lastShotAt = [:]
+        peerToPlayer = [:]
+        resetSelf()
+    }
+
+    private func resetSelf() {
+        ammo = Self.magSize
+        reloading = false
+        hp = Self.maxHP
+        alive = true
+        kills = 0
+        deaths = 0
+        remaining = Self.matchSeconds
+        feed = []
+        scores = []
+        aiming = false
+        reloadPrompt = false
+        killToast = nil
+    }
+
+    private func clean(_ name: String) -> String {
+        let t = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? "player" : String(t.prefix(12))
+    }
+
+    // MARK: - match start
+
+    func startMatch() {
+        guard isHost else { return }
+        startMatchInternal()
+        var msg = NetMessage(t: "start")
+        msg.remaining = Self.matchSeconds
+        msg.players = roster
+        connectivity.send(msg)
+    }
+
+    private func startMatchInternal() {
+        phase = .playing
+        poses = [:]
+        hpFor = [:]
+        killsFor = [:]
+        deathsFor = [:]
+        deadUntil = [:]
+        lastShotAt = [:]
+        for entry in roster {
+            hpFor[entry.id] = Self.maxHP
+            killsFor[entry.id] = 0
+            deathsFor[entry.id] = 0
+        }
+        resetSelf()
+        remaining = Self.matchSeconds
+        hostTimer?.invalidate()
+        hostTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            self.remaining = max(0, self.remaining - 1)
+            var tick = NetMessage(t: "tick")
+            tick.remaining = self.remaining
+            self.connectivity.send(tick)
+            if self.remaining <= 0 {
+                self.endMatch()
+            }
+        }
+    }
+
+    private func endMatch() {
+        hostTimer?.invalidate()
+        hostTimer = nil
+        let list = roster.map { entry in
+            ScoreEntry(
+                id: entry.id,
+                name: entry.name,
+                kills: killsFor[entry.id] ?? 0,
+                deaths: deathsFor[entry.id] ?? 0
+            )
+        }.sorted { $0.kills > $1.kills }
+        scores = list
+        phase = .ended
+        var msg = NetMessage(t: "end")
+        msg.scores = list
+        connectivity.send(msg)
+    }
+
+    func backToLobby() {
+        guard isHost else {
+            leaveAll()
+            return
+        }
+        hostTimer?.invalidate()
+        hostTimer = nil
+        connectivity.send(NetMessage(t: "lobby"))
+        phase = .lobby
+        poses = [:]
+        resetSelf()
+    }
+
+    // MARK: - networking glue
+
+    private func sendHello() {
+        var msg = NetMessage(t: "hello")
+        msg.id = myID
+        msg.name = myName
+        connectivity.send(msg)
+    }
+
+    private func handlePeersChanged() {
+        guard !deliberateLeave else { return }
+        let peerNames = Set(connectivity.connectedPeers.map { $0.displayName })
+
+        if isHost {
+            var changed = false
+            for (peerName, playerID) in Array(peerToPlayer) where !peerNames.contains(peerName) {
+                roster.removeAll { $0.id == playerID }
+                peerToPlayer.removeValue(forKey: peerName)
+                changed = true
+            }
+            if changed { broadcastRoster() }
+        } else if connectivity.connectedPeers.isEmpty && phase != .lobby {
+            phase = .lobby
+            roster = []
+            poses = [:]
+            resetSelf()
+        }
+    }
+
+    private func broadcastRoster() {
+        var msg = NetMessage(t: "roster")
+        msg.players = roster
+        connectivity.send(msg)
+    }
+
+    private func handle(_ m: NetMessage, fromPeer peerName: String?) {
+        switch m.t {
+        case "hello":
+            guard isHost, let id = m.id, let name = m.name else { return }
+            if let peerName { peerToPlayer[peerName.trimmingCharacters(in: .whitespaces)] = id }
+            if !roster.contains(where: { $0.id == id }) {
+                let team = roster.count % 2
+                roster.append(RosterEntry(id: id, name: name, team: team, isHost: false))
+            }
+            broadcastRoster()
+
+        case "roster":
+            if let players = m.players, !isHost {
+                roster = players
+            }
+
+        case "start":
+            if !isHost {
+                if let players = m.players, !players.isEmpty {
+                    roster = players
+                }
+                phase = .playing
+                poses = [:]
+                resetSelf()
+                remaining = m.remaining ?? Self.matchSeconds
+            }
+
+        case "pose":
+            if let id = m.id, let floats = m.matrix, let matrix = simd_float4x4(floats: floats) {
+                poses[id] = matrix
+            }
+
+        case "hitRequest":
+            guard isHost, let by = m.by, let target = m.target, let distance = m.distance else { return }
+            resolveHit(shooter: by, target: target, distance: Double(distance))
+
+        case "hitResult":
+            applyHitResult(
+                by: m.by,
+                target: m.target,
+                amount: m.amount ?? 0,
+                hp: m.hp ?? 0,
+                targetName: m.name
+            )
+
+        case "kill":
+            if let byID = m.by, let targetID = m.target {
+                let byName = roster.first(where: { $0.id == byID })?.name ?? m.byName ?? "?"
+                let victim = roster.first(where: { $0.id == targetID })?.name ?? m.name ?? "?"
+                feed.insert(FeedItem(text: "\(byName) tagged \(victim)", mine: byID == myID), at: 0)
+                if feed.count > 4 { feed.removeLast() }
+                // Clients do not run applyKill (host-only), so give a client
+                // shooter the same kill confirmation and tag chirp as the host.
+                if byID == myID {
+                    killToast = "TARGET DOWN · \(victim.uppercased())"
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) { [weak self] in
+                        self?.killToast = nil
+                    }
+                }
+            }
+
+        case "respawn":
+            if let id = m.id {
+                deadUntil.removeValue(forKey: id)
+            }
+            if m.id == myID {
+                alive = true
+                hp = Self.maxHP
+                reloading = false
+                ammo = Self.magSize
+            }
+
+        case "tick":
+            if !isHost, let r = m.remaining {
+                remaining = r
+            }
+
+        case "end":
+            if !isHost {
+                scores = m.scores ?? []
+                phase = .ended
+            }
+
+        case "lobby":
+            if !isHost {
+                phase = .lobby
+                poses = [:]
+                resetSelf()
+            }
+
+        default:
+            break
+        }
+    }
+
+    // MARK: - shooting
+
+    func consumeRound() -> Bool {
+        guard phase == .playing, alive, !reloading else { return false }
+        guard ammo > 0 else {
+            reloadPrompt = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                self?.reloadPrompt = false
+            }
+            return false
+        }
+        ammo -= 1
+        return true
+    }
+
+    func startReload() {
+        guard phase == .playing, alive, !reloading, ammo < Self.magSize else { return }
+        reloading = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak self] in
+            guard let self, self.phase == .playing, self.alive else {
+                self?.reloading = false
+                return
+            }
+            self.ammo = Self.magSize
+            self.reloading = false
+        }
+    }
+
+    // called by ARController after its own geometric hit test
+    func localHit(targetID: String, distance: Double) {
+        guard phase == .playing, alive else { return }
+        if isHost {
+            resolveHit(shooter: myID, target: targetID, distance: distance)
+        } else {
+            var msg = NetMessage(t: "hitRequest")
+            msg.by = myID
+            msg.target = targetID
+            msg.distance = Float(distance)
+            connectivity.send(msg)
+        }
+    }
+
+    private func resolveHit(shooter: String, target: String, distance: Double) {
+        guard phase == .playing else { return }
+        guard let shooterEntry = roster.first(where: { $0.id == shooter }),
+              let targetEntry = roster.first(where: { $0.id == target }) else { return }
+        guard shooterEntry.team != targetEntry.team else { return }
+
+        let now = Date()
+        if let until = deadUntil[target], until > now { return }
+        if let last = lastShotAt[shooter], now.timeIntervalSince(last) < Self.fireCooldown { return }
+        lastShotAt[shooter] = now
+
+        // Full damage inside 15 m: 34 x 3 = 102, so a close tag is always 3 hits.
+        // Past that it tapers linearly to 50% of base at maxRange.
+        let span = Self.maxRange - Self.fullDamageRange
+        let t = max(0, min(1, (distance - Self.fullDamageRange) / span))
+        let falloff = 1.0 - 0.5 * t
+        let dmg = max(1, Int((Self.baseDamage * falloff).rounded()))
+        let current = hpFor[target] ?? Self.maxHP
+        let next = max(0, current - dmg)
+        hpFor[target] = next
+
+        var result = NetMessage(t: "hitResult")
+        result.by = shooter
+        result.target = target
+        result.amount = dmg
+        result.hp = next
+        result.name = targetEntry.name
+        applyHitResult(by: shooter, target: target, amount: dmg, hp: next, targetName: targetEntry.name)
+
+        if next <= 0 {
+            deadUntil[target] = now.addingTimeInterval(Self.respawnSeconds)
+            killsFor[shooter] = (killsFor[shooter] ?? 0) + 1
+            deathsFor[target] = (deathsFor[target] ?? 0) + 1
+
+            var kill = NetMessage(t: "kill")
+            kill.by = shooter
+            kill.target = target
+            kill.byName = shooterEntry.name
+            kill.name = targetEntry.name
+            connectivity.send(kill)
+            applyKill(by: shooter, target: target, byName: shooterEntry.name, victimName: targetEntry.name)
+
+            let targetID = target
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.respawnSeconds) { [weak self] in
+                guard let self, self.phase == .playing else { return }
+                self.hpFor[targetID] = Self.maxHP
+                self.deadUntil.removeValue(forKey: targetID)
+                var respawn = NetMessage(t: "respawn")
+                respawn.id = targetID
+                self.connectivity.send(respawn)
+                if targetID == self.myID {
+                    self.alive = true
+                    self.hp = Self.maxHP
+                    self.reloading = false
+                    self.ammo = Self.magSize
+                }
+            }
+        }
+
+        var broadcast = result
+        broadcast.amount = dmg
+        connectivity.send(broadcast)
+    }
+
+    // runs on host and on every client that receives hitResult
+    private func applyHitResult(by: String?, target: String?, amount: Int, hp: Int, targetName: String?) {
+        if by == myID {
+            hitMarkerCounter += 1
+        }
+        // Mirror death state on every device so clients stop aiming at a downed
+        // player instead of burning rounds the host will reject.
+        if let target, hp <= 0 {
+            deadUntil[target] = Date().addingTimeInterval(Self.respawnSeconds)
+        }
+        guard let target, target == myID else { return }
+        guard phase == .playing else { return }
+        self.hp = hp
+        flashDamage()
+        if hp <= 0 {
+            alive = false
+            if let by, let name = roster.first(where: { $0.id == by })?.name {
+                killToast = "TAGGED BY \(name.uppercased())"
+            } else {
+                killToast = "TAGGED"
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+                self?.killToast = nil
+            }
+        }
+    }
+
+    private func applyKill(by: String, target: String, byName: String, victimName: String) {
+        feed.insert(FeedItem(text: "\(byName) tagged \(victimName)", mine: by == myID), at: 0)
+        if feed.count > 4 { feed.removeLast() }
+        if by == myID {
+            killToast = "TARGET DOWN · \(victimName.uppercased())"
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) { [weak self] in
+                self?.killToast = nil
+            }
+        }
+    }
+
+    private func flashDamage() {
+        damageFlash = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            self?.damageFlash = false
+        }
+    }
+
+    // MARK: - ar helpers
+
+    func broadcastPose(_ matrix: simd_float4x4) {
+        guard phase == .playing else { return }
+        var msg = NetMessage(t: "pose")
+        msg.id = myID
+        msg.matrix = matrix.floatArray
+        connectivity.send(msg, reliable: false)
+    }
+
+    func isAlive(_ id: String) -> Bool {
+        if id == myID { return alive }
+        if let until = deadUntil[id], until > Date() { return false }
+        return true
+    }
+
+    func teammate(of team: Int) -> Bool { team == self.myTeam }
+
+    var myTeam: Int {
+        roster.first(where: { $0.id == myID })?.team ?? 0
+    }
+}

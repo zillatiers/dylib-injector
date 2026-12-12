@@ -1,0 +1,37 @@
+name: ARLaserTag
+
+options:
+  bundleIdPrefix: com.arlasertag
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "15.0"
+  createIntermediateGroups: true
+
+targets:
+  ARLaserTag:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      # Info.plist sits one level up so it is never added to Copy Bundle Resources.
+      - path: ARLaserTag
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.arlasertag.app
+        PRODUCT_NAME: ARLaserTag
+        TARGETED_DEVICE_FAMILY: "2"
+        SWIFT_VERSION: "5.0"
+        SUPPORTS_MACCATALYST: NO
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: Info.plist
+        CODE_SIGN_STYLE: Automatic
+
+schemes:
+  ARLaserTag:
+    build:
+      targets:
+        ARLaserTag: all
+    run:
+      config: Debug
+    archive:
+      config: Release
