@@ -1,0 +1,14 @@
+node_modules/
+cert.pem
+key.pem
+*.log
+
+# Xcode / build output
+ios/build/
+ios/out/
+ios/DerivedData/
+ios/*.xcodeproj/xcuserdata/
+ios/*.xcworkspace/xcuserdata/
+xcuserdata/
+*.xcuserstate
+.DS_Store
