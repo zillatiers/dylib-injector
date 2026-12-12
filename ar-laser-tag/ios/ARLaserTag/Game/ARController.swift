@@ -10,6 +10,14 @@ import simd
 // room; the app only knows where their iPad is in the shared AR world.
 final class ARController: NSObject, ObservableObject, ARSessionDelegate {
     @Published var aiming = false
+    // What the last trigger pull actually did, in words: "HIT Zuo 3.2 m",
+    // "BLOCKED wall 1.4 m", "NO POSE", "SAME TEAM". The old build discarded
+    // every shot silently, which is why a dead match looked identical to a
+    // working one. The HUD shows this for two seconds after each shot.
+    @Published var lastShotReport: String = ""
+    // Live opponent state, updated at 4 Hz: distance and pose age, so a broken
+    // collaboration link is visible before a single shot is fired.
+    @Published var targetTelemetry: String = ""
 
     private weak var game: GameModel?
     private var sceneView: ARSCNView?
@@ -23,6 +31,7 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
     private let audio = BlasterAudio()
     private var lastPoseSent = Date.distantPast
     private var lastFireAt = Date.distantPast
+    private var lastTelemetryAt = Date.distantPast
     private var cancellables = Set<AnyCancellable>()
     private var rigBuilt = false
     private var loggedPlayingFrame = false
@@ -99,15 +108,40 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     // A rendered frame of the live AR view, camera feed included. The body
-    // scan calls this a handful of times per pass to keep a real photograph of
-    // the player, not just numbers. Must run on the main thread; the AR
+    // capture calls this a handful of times per pass to keep a real photograph
+    // of the player, not just numbers. Must run on the main thread; the AR
     // delegate hops here synchronously (a few tens of ms, three times a scan).
-    func snapshot() -> UIImage? {
+    //
+    // `clean` hides the weapon rig for the frame so the photo is of the person,
+    // not the virtual gun. The rig is restored before the caller gets the image.
+    func snapshot(clean: Bool = false) -> UIImage? {
         guard let sceneView else { return nil }
-        if Thread.isMainThread { return sceneView.snapshot() }
+        let work = { () -> UIImage? in
+            guard clean else { return sceneView.snapshot() }
+            let rigWasHidden = self.rigNode?.isHidden ?? false
+            let flashWasHidden = self.flashNode?.isHidden ?? false
+            let swayWasHidden = self.swayNode?.isHidden ?? false
+            self.rigNode?.isHidden = true
+            self.flashNode?.isHidden = true
+            self.swayNode?.isHidden = true
+            let image = sceneView.snapshot()
+            self.rigNode?.isHidden = rigWasHidden
+            self.flashNode?.isHidden = flashWasHidden
+            self.swayNode?.isHidden = swayWasHidden
+            return image
+        }
+        if Thread.isMainThread { return work() }
         var image: UIImage?
-        DispatchQueue.main.sync { image = sceneView.snapshot() }
+        DispatchQueue.main.sync { image = work() }
         return image
+    }
+
+    // LiDAR centre depth, current frame. Used by the self scan to place the
+    // subject at a real distance so the photo measurements are metric.
+    func centreDepth() -> Float? {
+        guard let frame = sceneView?.session.currentFrame, let depth = frame.sceneDepth else { return nil }
+        let value = centerDepth(depth.depthMap)
+        return value > 0.3 ? value : nil
     }
 
     // MARK: - ARSessionDelegate
@@ -137,6 +171,38 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
             }
         case .ended:
             loggedPlayingFrame = false
+        }
+
+        if game.phase == .playing, now.timeIntervalSince(lastTelemetryAt) >= 0.25 {
+            lastTelemetryAt = now
+            publishTelemetry()
+        }
+    }
+
+    // Four times a second, in words, so the HUD can show whether the opponent
+    // is actually locatable. A match where collaboration never merged looks
+    // exactly like a match where it did, until now.
+    private func publishTelemetry() {
+        guard let game else { return }
+        guard let frame = sceneView?.session.currentFrame else { return }
+        let enemies = game.roster.filter { $0.team != game.myTeam && $0.id != game.myID }
+        guard let enemy = enemies.first else {
+            updateTelemetry("NO ENEMY · CHECK TEAMS")
+            return
+        }
+        guard let pose = game.livePose(enemy.id, maxAge: 5) else {
+            updateTelemetry("NO POSE · \(enemy.name.uppercased())")
+            return
+        }
+        let distance = simd_length(position(pose) - position(frame.camera.transform))
+        let age = game.poseAge(enemy.id) ?? 99
+        updateTelemetry(String(format: "ENEMY %@ %.1f m · %.1fs", enemy.name.uppercased(), distance, age))
+    }
+
+    private func updateTelemetry(_ text: String) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.targetTelemetry != text else { return }
+            self.targetTelemetry = text
         }
     }
 
@@ -239,14 +305,35 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
         recoil()
         muzzleFlash()
 
-        if let hit = hitTest() {
+        switch resolveShot() {
+        case .hit(let hit):
             tracer(to: hit.point)
+            report("HIT \(hit.name.uppercased()) · \(String(format: "%.1f", hit.distance)) m")
             game.localHit(targetID: hit.playerID, distance: Double(hit.distance))
-        } else if let frame = sceneView?.session.currentFrame {
-            let m = frame.camera.transform
-            let origin = position(m)
-            let dir = forward(m)
-            tracer(to: origin + dir * 40)
+        case .miss(let why):
+            report(why)
+            if let frame = sceneView?.session.currentFrame {
+                let m = frame.camera.transform
+                let origin = position(m)
+                let dir = forward(m)
+                tracer(to: origin + dir * 40)
+            }
+        }
+    }
+
+    // Every trigger pull says what it did. Silence was the old build's worst
+    // behaviour: a blocked shot, a stale pose and a same-team filter all looked
+    // identical to a miss.
+    private func report(_ text: String) {
+        Diag.log("shot \(text)")
+        if Thread.isMainThread {
+            lastShotReport = text
+        } else {
+            DispatchQueue.main.async { [weak self] in self?.lastShotReport = text }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) { [weak self] in
+            guard let self, self.lastShotReport == text else { return }
+            self.lastShotReport = ""
         }
     }
 
@@ -305,12 +392,23 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
 
     private struct Hit {
         let playerID: String
+        let name: String
         let distance: Float
         let point: SIMD3<Float>
     }
 
-    private func hitTest() -> Hit? {
-        guard let game, let frame = sceneView?.session.currentFrame else { return nil }
+    private enum ShotOutcome {
+        case hit(Hit)
+        case miss(String)
+    }
+
+    // One trigger pull, one verdict. Every rejection path names itself so the
+    // HUD can say why nothing happened: wrong team, stale pose, clean miss, or
+    // a real occluder.
+    private func resolveShot() -> ShotOutcome {
+        guard let game, let frame = sceneView?.session.currentFrame else {
+            return .miss("NO AR FRAME")
+        }
         let m = frame.camera.transform
         let origin = position(m)
         let dir = forward(m)
@@ -319,13 +417,22 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
         let scale: Float = game.aiming ? 1.0 : 1.15
         let maxDistance = Float(GameModel.maxHitDistance)
 
-        var best: (hit: Hit, along: Float)?
+        let enemies = game.roster.filter { $0.team != team && $0.id != game.myID }
+        guard !enemies.isEmpty else { return .miss("SAME TEAM · NO TARGET") }
 
-        for entry in game.roster where entry.team != team && entry.id != game.myID {
-            guard let targetPose = game.livePose(entry.id), game.isAlive(entry.id) else { continue }
+        var best: (hit: Hit, along: Float)?
+        var sawPose = false
+        var lastName = "TARGET"
+
+        for entry in enemies {
+            guard let targetPose = game.livePose(entry.id) else { continue }
+            sawPose = true
+            lastName = entry.name
+            guard game.isAlive(entry.id) else { continue }
+
             let profile = game.bodyProfile(for: entry.id)
             if loggedProfiles.insert(entry.id).inserted {
-                Diag.log("hit profile \(entry.name) scanned=\(profile.scanned) w=\(profile.shoulderWidth) d=\(profile.chestDepth) h=\(profile.height)")
+                Diag.log("hit profile \(entry.name) scanned=\(profile.scanned) h=\(profile.height) w=\(profile.shoulderWidth) d=\(profile.chestDepth) colour=\(profile.frontColor?.name ?? "-")")
             }
             guard let along = bodyIntersection(
                 origin: origin,
@@ -337,21 +444,34 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
             guard along > 0.4, along < maxDistance else { continue }
 
             if best == nil || along < best!.along {
-                best = (Hit(playerID: entry.id, distance: along, point: origin + dir * along), along)
+                best = (Hit(playerID: entry.id, name: entry.name, distance: along, point: origin + dir * along), along)
             }
         }
 
-        guard let hit = best?.hit else { return nil }
-        if isBlocked(from: origin, direction: dir, targetDistance: hit.distance) {
-            return nil
+        guard sawPose else { return .miss("NO POSE · \(lastName.uppercased())") }
+        guard let best else { return .miss("MISS · \(lastName.uppercased())") }
+
+        // The target's own iPad rides in front of their chest; occlusion must
+        // not read their hardware as a wall between the two of you.
+        let targetDevice = game.livePose(best.hit.playerID).map { position($0) }
+        if let blocker = occlusion(
+            from: origin,
+            direction: dir,
+            bodyEntry: best.hit.distance,
+            targetDevice: targetDevice
+        ) {
+            return .miss("BLOCKED \(blocker.kind) · \(String(format: "%.1f", blocker.distance)) m")
         }
-        return hit
+        return .hit(best.hit)
     }
 
-    // Ray against the player's real body. Three volumes anchored to their
-    // device pose: a torso box, a hip/leg box under it, and a head sphere on
-    // top. A shot that misses all three is a miss — no invisible sphere around
-    // the other iPad, and no free hits on empty air.
+    // Ray against the player's real body, placed in world space from the
+    // measured height: feet on the floor plane, head at the top. Five volumes —
+    // legs, hips, torso, neck, head. This is the person, not the iPad, so aiming
+    // at a chest or a hip registers no matter how high the device is held. The
+    // old anchor put a single torso box four centimetres *below* the other
+    // iPad, which is why a clean shot at a waist-high hold missed by half a
+    // metre.
     private func bodyIntersection(
         origin: SIMD3<Float>,
         direction: SIMD3<Float>,
@@ -359,76 +479,79 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
         profile: BodyProfile,
         scale: Float
     ) -> Float? {
-        let cameraForward = forward(pose)
-        var flat = SIMD3<Float>(cameraForward.x, 0, cameraForward.z)
-        if simd_length(flat) < 0.001 { flat = SIMD3<Float>(0, 0, -1) }
-        let facing = simd_normalize(flat)
-
         let up = SIMD3<Float>(0, 1, 0)
+        let facing = horizontalFacing(pose)
         let right = simd_normalize(simd_cross(up, facing))
 
-        // The iPad rides in front of the chest. The torso box sits just behind
-        // and below it — close enough to overlap the person even when the arms
-        // are extended, instead of floating a forearm's length off the body.
         let device = position(pose)
-        let chestCenter = device
-            - facing * BodyProfile.bodyBack
-            - up * BodyProfile.chestDrop
+        let h = max(1.25, min(2.05, profile.height))
+        let floorY = floorHeight(below: device.y, height: h)
 
-        let torsoExtents = SIMD3<Float>(
-            max(profile.halfWidth, 0.20) * scale,
-            profile.halfHeight,
-            max(profile.halfDepth, 0.12) * scale
-        )
+        // Body centre line: the device's column, pulled back toward the chest.
+        let base = SIMD3<Float>(device.x, 0, device.z) - facing * BodyProfile.bodyBack
+
+        let halfW = max(0.20, profile.halfWidth)
+        let halfD = max(0.12, profile.halfDepth)
 
         var nearest: Float?
 
-        if let t = boxEntry(
-            origin: origin,
-            direction: direction,
-            center: chestCenter,
-            right: right,
-            up: up,
-            forward: facing,
-            extents: torsoExtents
-        ), t > 0 {
-            nearest = t
-        }
-
-        // Hips and thighs: a second box under the torso so leg shots register,
-        // sized without the hip-fire forgiveness so aiming at the floor beside
-        // someone's feet does not.
-        let hipCenter = chestCenter - up * (profile.halfHeight * 1.55)
-        let hipExtents = SIMD3<Float>(
-            max(profile.halfWidth, 0.20) * 0.85,
-            profile.halfHeight * 0.95,
-            max(profile.halfDepth, 0.12) * 0.85
-        )
-        if let t = boxEntry(
-            origin: origin,
-            direction: direction,
-            center: hipCenter,
-            right: right,
-            up: up,
-            forward: facing,
-            extents: hipExtents
-        ), t > 0 {
+        func addBox(_ centreY: Float, _ halfHeight: Float, _ width: Float, _ depth: Float) {
+            let centre = SIMD3<Float>(base.x, floorY + centreY, base.z)
+            guard let t = boxEntry(
+                origin: origin,
+                direction: direction,
+                center: centre,
+                right: right,
+                up: up,
+                forward: facing,
+                extents: SIMD3<Float>(width, halfHeight, depth)
+            ), t > 0 else { return }
             nearest = min(nearest ?? t, t)
         }
 
-        // Head sphere sits on the shoulders, not a head-height above them.
-        let headCenter = chestCenter
-            + up * (profile.halfHeight + BodyProfile.headRadius * 0.8)
+        addBox(0.24 * h, 0.24 * h, max(0.13, halfW * 0.65) * scale, max(0.10, halfD * 0.80) * scale)   // legs
+        addBox(0.52 * h, 0.10 * h, max(0.17, halfW * 0.85) * scale, max(0.11, halfD * 0.90) * scale)   // hips
+        addBox(0.72 * h, 0.12 * h, halfW * scale, halfD * scale)                                      // torso
+        addBox(0.855 * h, 0.045 * h, max(0.10, halfW * 0.45) * scale, max(0.09, halfD * 0.60) * scale) // neck
+
+        let headCentre = SIMD3<Float>(base.x, floorY + 0.925 * h, base.z)
+        let headRadius = max(0.11, 0.10 * h) * max(1, scale)
         if let t = sphereEntry(
             origin: origin,
             direction: direction,
-            center: headCenter,
-            radius: BodyProfile.headRadius * max(1, scale)
+            center: headCentre,
+            radius: headRadius
         ), t > 0 {
             nearest = min(nearest ?? t, t)
         }
 
         return nearest
+    }
+
+    // Floor Y for a body of this height. A detected horizontal plane only
+    // counts if it sits half a body to a full body below the held iPad — that
+    // rejects tables and desks, which are closer than a floor. Without a plane,
+    // assume the iPad is carried at about 62% of body height.
+    private func floorHeight(below deviceY: Float, height: Float) -> Float {
+        var floor: Float?
+        if let frame = sceneView?.session.currentFrame {
+            for anchor in frame.anchors {
+                guard let plane = anchor as? ARPlaneAnchor,
+                      plane.alignment == .horizontal else { continue }
+                let y = plane.transform.columns.3.y
+                let drop = deviceY - y
+                guard drop > height * 0.45, drop < height * 1.05 else { continue }
+                floor = min(floor ?? y, y)
+            }
+        }
+        return floor ?? (deviceY - height * 0.62)
+    }
+
+    private func horizontalFacing(_ pose: simd_float4x4) -> SIMD3<Float> {
+        let f = forward(pose)
+        var flat = SIMD3<Float>(f.x, 0, f.z)
+        if simd_length(flat) < 0.001 { flat = SIMD3<Float>(0, 0, -1) }
+        return simd_normalize(flat)
     }
 
     // Slab test in the box's own frame. Returns entry distance along the ray.
@@ -465,7 +588,10 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
             tMax = min(tMax, t2)
             if tMin > tMax { return nil }
         }
-        return tMin
+        // Origin already inside the box (point-blank shot): enter at the exit
+        // plane's negative — clamp to a hair in front instead of rejecting.
+        guard tMax > 0 else { return nil }
+        return max(tMin, 0.01)
     }
 
     private func sphereEntry(
@@ -486,74 +612,120 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
         return far > 0 ? far : nil
     }
 
-    // A wall between the muzzle and the target cancels the shot. Three
-    // independent signals, strongest first:
+    // Something solid between the muzzle and the target cancels the shot.
+    // The previous version trusted three things it should not have:
+    //
+    //   * ARRaycastQuery .estimatedPlane — an unbounded *guess* at where a wall
+    //     might continue. Nudge it a few centimetres forward and every legal
+    //     shot at a target standing near a wall is cancelled.
+    //   * view.hitTest(.featurePoint) — returns the target's own chest, their
+    //     iPad, and the floor, all of which sit in front of the hit volume.
+    //   * a 0.30 m margin, which is thinner than a torso is deep.
+    //
+    // What is left is only geometry ARKit actually observed, and it must be
+    // bounded:
     //   1. LiDAR depth at the aim point — the shot runs down the camera axis,
-    //      so the centre of the depth map is the first real surface in its path.
-    //   2. ARKit raycast against detected planes, horizontal and vertical.
-    //   3. A triangle test against the LiDAR scene mesh, when the device has one.
-    // A legacy hit test with feature points covers the non-LiDAR mini. The
-    // margin absorbs the target's own body depth, so a wall right behind them
-    // never turns a legal hit into a block.
-    private func isBlocked(from origin: SIMD3<Float>, direction: SIMD3<Float>, targetDistance: Float) -> Bool {
-        guard let session = sceneView?.session else { return false }
-        let margin: Float = 0.30
-        let limit = targetDistance - margin
-        guard limit > 0.2 else { return false }
+    //      so the depth map centre is the first real surface in its path.
+    //   2. Detected ARPlaneAnchor rectangles, clipped to their measured extent.
+    //      No extent, no block: a guessed plane blocks nothing.
+    //   3. The LiDAR reconstruction mesh, triangle by triangle.
+    //
+    // Any hit that lands within reach of the target's own iPad is discarded.
+    // The iPad rides in front of their chest, so a depth or mesh reading on it
+    // is their hardware, not a wall.
+    private struct Blocker {
+        let kind: String
+        let distance: Float
+    }
 
-        if let frame = session.currentFrame, let depth = frame.sceneDepth {
-            let surface = centerDepth(depth.depthMap)
-            if surface > 0.05, surface < limit {
-                Diag.log("occluded depth=\(String(format: "%.2f", surface)) target=\(String(format: "%.2f", targetDistance))")
-                return true
+    private func occlusion(
+        from origin: SIMD3<Float>,
+        direction: SIMD3<Float>,
+        bodyEntry: Float,
+        targetDevice: SIMD3<Float>?
+    ) -> Blocker? {
+        guard let frame = sceneView?.session.currentFrame else { return nil }
+        // Margin is wider than a chest is deep, so the target's own torso can
+        // never be mistaken for a wall standing in front of them.
+        let margin: Float = 0.55
+        let limit = bodyEntry - margin
+        guard limit > 0.25 else { return nil }
+
+        func isOwnHardware(_ distance: Float) -> Bool {
+            guard let device = targetDevice else { return false }
+            let point = origin + direction * distance
+            return simd_length(point - device) < 0.85
+        }
+
+        var best: Blocker?
+
+        func consider(_ kind: String, _ distance: Float) {
+            guard distance > 0.05, distance < limit else { return }
+            guard !isOwnHardware(distance) else { return }
+            if distance < (best?.distance ?? .greatestFiniteMagnitude) {
+                best = Blocker(kind: kind, distance: distance)
             }
         }
 
-        // ARRaycastQuery.Target is a single enum case, not a mask — ask each
-        // target in turn and keep the nearest surface. .estimatedPlane also
-        // intersects the scene mesh when reconstruction is on, which is what
-        // catches white walls with no features.
-        let targets: [ARRaycastQuery.Target] = [.existingPlaneGeometry, .existingPlaneInfinite, .estimatedPlane]
-        for target in targets {
-            let query = ARRaycastQuery(
-                origin: origin,
-                direction: direction,
-                allowing: target,
-                alignment: .any
-            )
-            for result in session.raycast(query) {
-                let p = result.worldTransform.columns.3
-                let distance = simd_length(SIMD3<Float>(p.x, p.y, p.z) - origin)
-                if distance > 0.05, distance < limit {
-                    Diag.log("occluded plane=\(String(format: "%.2f", distance)) target=\(String(format: "%.2f", targetDistance))")
-                    return true
-                }
-            }
+        if let depth = frame.sceneDepth {
+            consider("DEPTH", centerDepth(depth.depthMap))
         }
 
-        if let view = sceneView {
-            let points = view.hitTest(
-                view.center,
-                types: [.existingPlaneUsingGeometry, .estimatedVerticalPlane, .estimatedHorizontalPlane, .featurePoint]
-            )
-            for result in points {
-                let p = result.worldTransform.columns.3
-                let distance = simd_length(SIMD3<Float>(p.x, p.y, p.z) - origin)
-                if distance > 0.05, distance < limit {
-                    Diag.log("occluded feature=\(String(format: "%.2f", distance)) target=\(String(format: "%.2f", targetDistance))")
-                    return true
-                }
-            }
+        if let plane = planeHit(frame: frame, origin: origin, direction: direction, maxDistance: limit) {
+            consider("WALL", plane)
         }
 
-        if let frame = session.currentFrame,
-           let meshDistance = meshHit(frame: frame, origin: origin, direction: direction, maxDistance: limit),
-           meshDistance < limit {
-            Diag.log("occluded mesh=\(String(format: "%.2f", meshDistance)) target=\(String(format: "%.2f", targetDistance))")
-            return true
+        if let mesh = meshHit(frame: frame, origin: origin, direction: direction, maxDistance: limit) {
+            consider("MESH", mesh)
         }
 
-        return false
+        if let best {
+            Diag.log("occluded \(best.kind) \(String(format: "%.2f", best.distance)) body \(String(format: "%.2f", bodyEntry))")
+        }
+        return best
+    }
+
+    // Ray against detected plane rectangles, bounded by the extent ARKit
+    // actually measured. The plane's local XZ rectangle is the observed patch;
+    // a plane whose extent is still zero is a hint, not a surface, and is
+    // skipped. Works for horizontal and vertical planes: both are flat in
+    // local space, normal along local +Y.
+    private func planeHit(
+        frame: ARFrame,
+        origin: SIMD3<Float>,
+        direction: SIMD3<Float>,
+        maxDistance: Float
+    ) -> Float? {
+        var nearest: Float?
+
+        for anchor in frame.anchors {
+            guard let plane = anchor as? ARPlaneAnchor else { continue }
+            let extent = plane.planeExtent
+            let halfW = extent.width * 0.5
+            let halfH = extent.height * 0.5
+            // An unmeasured patch, or one smaller than a fist, cannot shield a body.
+            guard halfW > 0.10, halfH > 0.10 else { continue }
+
+            let inv = simd_inverse(plane.transform)
+            let localOrigin4 = inv * SIMD4<Float>(origin, 1)
+            let localDir4 = inv * SIMD4<Float>(direction, 0)
+            let localOrigin = SIMD3<Float>(localOrigin4.x, localOrigin4.y, localOrigin4.z)
+            let localDir = SIMD3<Float>(localDir4.x, localDir4.y, localDir4.z)
+            guard abs(localDir.y) > 1e-4 else { continue }
+
+            let t = -localOrigin.y / localDir.y
+            guard t > 0.05, t < maxDistance else { continue }
+
+            // Point-in-rectangle inside the measured patch, offset by the
+            // extent's centre (which is not always the anchor origin).
+            let p = localOrigin + localDir * t
+            let c = extent.center
+            guard abs(p.x - c.x) <= halfW, abs(p.z - c.z) <= halfH else { continue }
+
+            nearest = min(nearest ?? t, t)
+        }
+
+        return nearest
     }
 
     // Median of a small patch at the depth-map centre. Single texels drop out

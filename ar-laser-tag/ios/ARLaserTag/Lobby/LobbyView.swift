@@ -108,10 +108,25 @@ struct LobbyView: View {
                         .tracking(1.6)
                         .foregroundColor(Theme.dim)
                     Text(game.myBody.scanned
-                         ? "scanned · \(game.myBody.summary)"
-                         : "not scanned · default body")
+                         ? game.myBody.descriptor
+                         : "not scanned · 3 photos: front, back, face")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundColor(game.myBody.scanned ? Theme.accent : Theme.text.opacity(0.8))
+                        .lineLimit(2)
+                    if let color = game.myBody.frontColor {
+                        HStack(spacing: 6) {
+                            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                .fill(Color(hex: color.hex) ?? Color.white.opacity(0.2))
+                                .frame(width: 12, height: 12)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                        .stroke(Theme.stroke, lineWidth: 0.5)
+                                )
+                            Text("clothing \(color.name)")
+                                .font(.system(size: 11))
+                                .foregroundColor(Theme.dim)
+                        }
+                    }
                 }
                 Spacer()
                 Button {
@@ -360,9 +375,10 @@ struct LobbyView: View {
                     Text("·")
                         .font(.system(size: 10))
                         .foregroundColor(Theme.dim)
-                    Text(scanned ? "body scanned" : "body not scanned")
+                    Text(scanned ? game.bodyProfile(for: entry.id).descriptor : "body not scanned")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundColor(scanned ? Theme.accent : Theme.dim)
+                        .lineLimit(1)
                     if photos > 0 {
                         Text("·")
                             .font(.system(size: 10))

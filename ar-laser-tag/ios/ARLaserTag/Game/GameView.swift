@@ -68,6 +68,23 @@ struct GameView: View {
                 .padding(.horizontal, 22)
                 .padding(.vertical, 14)
 
+                // Diagnostic strip: what the last shot actually did, and whether
+                // the opponent is locatable at all. Without this, a blocked shot,
+                // a stale pose and a same-team filter all look like a dead gun.
+                VStack(alignment: .leading, spacing: 6) {
+                    if !ar.targetTelemetry.isEmpty {
+                        diagnosticPill(ar.targetTelemetry, color: Theme.dim)
+                    }
+                    if !ar.lastShotReport.isEmpty {
+                        diagnosticPill(ar.lastShotReport, color: shotColor)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .padding(.leading, 22)
+                .padding(.top, 72)
+                .allowsHitTesting(false)
+
                 // kill feed
                 VStack {
                     HStack {
@@ -186,6 +203,29 @@ struct GameView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
         .panel(radius: 12)
+    }
+
+    private var shotColor: Color {
+        if ar.lastShotReport.hasPrefix("HIT") { return Theme.accent }
+        if ar.lastShotReport.hasPrefix("BLOCKED")
+            || ar.lastShotReport.hasPrefix("NO POSE")
+            || ar.lastShotReport.hasPrefix("SAME TEAM") { return Theme.warn }
+        return Theme.dim
+    }
+
+    private func diagnosticPill(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.system(size: 11, weight: .heavy, design: .monospaced))
+            .tracking(0.6)
+            .foregroundColor(color)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color.black.opacity(0.6))
+            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .stroke(color.opacity(0.25), lineWidth: 1)
+            )
     }
 
     private func killToast(_ text: String) -> some View {

@@ -43,3 +43,20 @@ extension View {
         modifier(PanelBackground(radius: radius))
     }
 }
+
+extension Color {
+    // "#1F3A5C" → Color. The body scan stores clothing colour as hex, so the
+    // lobby swatch is exactly the pixel colour Vision measured. Unparsable
+    // strings return nil and the caller draws a neutral placeholder instead of
+    // silently black.
+    init?(hex: String) {
+        var s = hex.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.hasPrefix("#") { s.removeFirst() }
+        guard s.count == 6, let value = UInt32(s, radix: 16) else { return nil }
+        self = Color(
+            red: Double((value >> 16) & 0xFF) / 255,
+            green: Double((value >> 8) & 0xFF) / 255,
+            blue: Double(value & 0xFF) / 255
+        )
+    }
+}

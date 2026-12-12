@@ -654,6 +654,14 @@ final class GameModel: ObservableObject {
         return poses[id]
     }
 
+    // Age of the last pose in seconds, regardless of whether it still counts as
+    // live. The HUD shows this so a link that stopped broadcasting reads as a
+    // number climbing instead of a match that mysteriously stopped working.
+    func poseAge(_ id: String) -> TimeInterval? {
+        guard let at = posesAt[id] else { return nil }
+        return Date().timeIntervalSince(at)
+    }
+
     func bodyProfile(for id: String) -> BodyProfile {
         if id == myID { return myBody }
         return bodyProfiles[id] ?? .standard

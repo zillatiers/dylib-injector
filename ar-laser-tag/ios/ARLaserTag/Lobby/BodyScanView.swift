@@ -21,6 +21,8 @@ struct BodyScanOverlay: View {
             return Color.white.opacity(0.55)
         case .front, .turn, .back:
             return scanner.targetLocked || isSelf ? Theme.accent : Theme.warn
+        case .analyzing:
+            return Theme.accent.opacity(0.8)
         case .result:
             return scanner.sample != nil ? Theme.accent : Theme.warn
         }
@@ -106,7 +108,7 @@ struct BodyScanOverlay: View {
                     .font(.system(size: 28, weight: .black, design: .rounded))
                     .foregroundColor(Theme.text)
                     .lineLimit(1)
-                Text(isSelf ? "front pass, then back pass" : "walk around them, keep the whole body in frame")
+                Text(isSelf ? "front photo, turn, back photo" : "walk around them, keep the whole body in frame")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundColor(Theme.dim)
             }
@@ -116,14 +118,14 @@ struct BodyScanOverlay: View {
             VStack(alignment: .trailing, spacing: 6) {
                 HStack(spacing: 7) {
                     Circle()
-                        .fill(scanner.targetLocked || (isSelf && scanner.pointCount > 200) ? Theme.accent : Theme.warn)
+                        .fill(lockDot)
                         .frame(width: 8, height: 8)
                     Text(lockLabel)
                         .font(.system(size: 11, weight: .heavy))
                         .tracking(1)
                         .foregroundColor(Theme.text)
                 }
-                Text("\(scanner.pointCount.formatted()) pts")
+                Text("\(photoCount)/2 photos")
                     .font(.system(size: 11, weight: .semibold, design: .rounded))
                     .foregroundColor(Theme.dim)
             }
@@ -138,12 +140,38 @@ struct BodyScanOverlay: View {
         }
     }
 
-    private var lockLabel: String {
-        if isSelf { return scanner.pointCount > 200 ? "BODY IN VIEW" : "STEP CLOSER" }
-        if scanner.targetLocked {
-            return "LOCKED · \(String(format: "%.1f", scanner.targetDistance)) m"
+    private var photoCount: Int {
+        var n = 0
+        if scanner.frontPhoto != nil { n += 1 }
+        if scanner.backPhoto != nil { n += 1 }
+        return n
+    }
+
+    private var lockDot: Color {
+        switch scanner.stage {
+        case .countdown:
+            return Theme.warn
+        case .front, .turn, .back:
+            return scanner.targetLocked || isSelf ? Theme.accent : Theme.warn
+        case .analyzing, .result:
+            return scanner.sample != nil ? Theme.accent : Theme.warn
+        case .idle:
+            return Theme.dim
         }
-        return "WAITING FOR \(target.name.uppercased())"
+    }
+
+    private var lockLabel: String {
+        switch scanner.stage {
+        case .idle: return "READY"
+        case .countdown: return "STARTING"
+        case .analyzing: return "READING BODY"
+        case .result: return scanner.sample != nil ? "CAPTURED" : "NO CAPTURE"
+        case .front, .turn, .back:
+            if scanner.targetLocked {
+                return "LOCKED · \(String(format: "%.1f", scanner.targetDistance)) m"
+            }
+            return isSelf ? "LIVE VIEW" : "WAITING FOR \(target.name.uppercased())"
+        }
     }
 
     @ViewBuilder
@@ -151,7 +179,7 @@ struct BodyScanOverlay: View {
         VStack(spacing: 12) {
             switch scanner.stage {
             case .idle, .countdown, .front, .turn, .back:
-                Text(scanner.message.isEmpty ? "Point the camera at the body and hold still." : scanner.message)
+                Text(scanner.message.isEmpty ? "Stand inside the outline and hold still." : scanner.message)
                     .font(.system(size: 16, weight: .heavy))
                     .tracking(0.6)
                     .foregroundColor(Theme.text)
@@ -160,10 +188,21 @@ struct BodyScanOverlay: View {
 
                 progressBar
 
-                Text("The outline is the target zone. Fit the person inside it, then move around them slowly — the counter climbing means real body points are being captured.")
+                Text("The outline is the target zone. Stand with the whole body inside it and the camera takes a real photograph — Vision measures your silhouette and reads the clothing colour from it.")
                     .font(.system(size: 11))
                     .foregroundColor(Theme.dim)
                     .multilineTextAlignment(.center)
+
+            case .analyzing:
+                Text("ANALYZING BODY")
+                    .font(.system(size: 11, weight: .heavy))
+                    .tracking(2.4)
+                    .foregroundColor(Theme.dim)
+                Text("Finding the person, measuring shoulders and hips, reading the clothing colour.")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(Theme.text)
+                    .multilineTextAlignment(.center)
+                progressBar
 
             case .result:
                 if let sample = scanner.sample {
@@ -171,12 +210,25 @@ struct BodyScanOverlay: View {
                         .font(.system(size: 11, weight: .heavy))
                         .tracking(2.4)
                         .foregroundColor(Theme.dim)
-                    Text(sample.summary)
+                    Text("\(Int((sample.height * 100).rounded())) cm")
                         .font(.system(size: 36, weight: .black, design: .rounded))
                         .foregroundColor(Theme.text)
-                    Text("shoulders × chest depth · height \(String(format: "%.2f", sample.height)) m")
+                    Text("height · shoulders \(sample.summary)")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundColor(Theme.dim)
+
+                    HStack(spacing: 8) {
+                        colorChip("FRONT", sample.frontColor)
+                        colorChip("BACK", sample.backColor)
+                    }
+                    .padding(.top, 2)
+
+                    if !scanner.analysisNote.isEmpty {
+                        Text(scanner.analysisNote.uppercased())
+                            .font(.system(size: 9, weight: .heavy))
+                            .tracking(1.6)
+                            .foregroundColor(Theme.dim.opacity(0.8))
+                    }
 
                     photoStrip
                         .padding(.top, 4)
@@ -251,6 +303,33 @@ struct BodyScanOverlay: View {
         }
     }
 
+    // One clothing swatch read off the photographs: the actual hex drawn beside
+    // the word Vision picked, so the operator can see whether the read is sane.
+    private func colorChip(_ title: String, _ color: ClothingColor?) -> some View {
+        HStack(spacing: 8) {
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(color.flatMap { Color(hex: $0.hex) } ?? Color.white.opacity(0.14))
+                .frame(width: 22, height: 22)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(Theme.stroke, lineWidth: 1)
+                )
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.system(size: 9, weight: .heavy))
+                    .tracking(1.4)
+                    .foregroundColor(Theme.dim)
+                Text((color?.name ?? "unknown").uppercased())
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundColor(Theme.text)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(Color.white.opacity(0.06))
+        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+    }
+
     private var controls: some View {
         HStack(spacing: 12) {
             switch scanner.stage {
@@ -269,6 +348,16 @@ struct BodyScanOverlay: View {
                     secondaryLabel("STOP", icon: "stop.fill")
                 }
                 .buttonStyle(.plain)
+
+            case .analyzing:
+                Text("READING THE PHOTOGRAPHS…")
+                    .font(.system(size: 12, weight: .heavy))
+                    .tracking(1.6)
+                    .foregroundColor(Theme.dim)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 14)
+                    .background(Color.black.opacity(0.45))
+                    .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
 
             case .result:
                 if let sample = scanner.sample {
