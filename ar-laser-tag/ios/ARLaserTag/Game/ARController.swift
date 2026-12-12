@@ -25,6 +25,12 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
     private var lastFireAt = Date.distantPast
     private var cancellables = Set<AnyCancellable>()
     private var rigBuilt = false
+    private var mapTimer: Timer?
+    private var lastMapSent = Date.distantPast
+    private var worldMapApplied = false
+    private var mapsSent = 0
+    private var lastMapPeerCount = 0
+    private var sentMapThisMatch = false
 
     // MARK: - setup
 
@@ -33,6 +39,33 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
         self.game = game
         game.onCollabData = { [weak self] data in
             self?.applyCollaboration(data)
+        }
+        game.onWorldMapData = { [weak self] data in
+            self?.applyWorldMap(data)
+        }
+        // Host: push a world map as soon as anyone connects, and again when the
+        // round starts, so every client runs in the host's coordinate frame.
+        game.$connectedCount
+            .receive(on: RunLoop.main)
+            .sink { [weak self] count in
+                guard count > 0 else { return }
+                self?.sendWorldMapIfPossible()
+            }
+            .store(in: &cancellables)
+        game.$phase
+            .receive(on: RunLoop.main)
+            .sink { [weak self] phase in
+                guard let self else { return }
+                if phase == .playing {
+                    self.sendWorldMapIfPossible()
+                } else {
+                    self.sentMapThisMatch = false
+                    self.mapsSent = 0
+                }
+            }
+            .store(in: &cancellables)
+        mapTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+            self?.sendWorldMapIfPossible()
         }
         game.$aiming
             .receive(on: RunLoop.main)
@@ -94,19 +127,73 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     func session(_ session: ARSession, didOutputCollaborationData data: ARSession.CollaborationData) {
-        guard let game, game.phase == .playing else { return }
+        guard let game else { return }
         let archived = (try? NSKeyedArchiver.archivedData(withRootObject: data, requiringSecureCoding: true))
             ?? (try? NSKeyedArchiver.archivedData(withRootObject: data, requiringSecureCoding: false))
         guard let archivedData = archived else { return }
-        game.connectivity.sendCollaboration(archivedData)
+        game.connectivity.sendCollaboration(archivedData, reliable: data.priority == .critical)
+    }
+
+    // Host side: archive the live world map and ship it to every guest. This
+    // gives guests the host's exact origin instead of waiting on a mid-match
+    // collaborative merge.
+    private func sendWorldMapIfPossible() {
+        guard let game, game.isHost, game.connectedCount > 0 else { return }
+        let peerCount = game.connectedCount
+        let newPeer = peerCount != lastMapPeerCount
+        // One map at match start, one per roster change, then a few spaced
+        // retries for guests whose relocalization has not converged yet.
+        guard (!sentMapThisMatch || newPeer || mapsSent < 6), mapsSent < 10,
+              Date().timeIntervalSince(lastMapSent) > 2,
+              let session = sceneView?.session,
+              let frame = session.currentFrame,
+              frame.worldMappingStatus == .mapped || frame.worldMappingStatus == .extending,
+              let map = frame.worldMap,
+              let data = (try? NSKeyedArchiver.archivedData(withRootObject: map, requiringSecureCoding: true))
+                  ?? (try? NSKeyedArchiver.archivedData(withRootObject: map, requiringSecureCoding: false))
+        else { return }
+        lastMapSent = Date()
+        lastMapPeerCount = peerCount
+        sentMapThisMatch = true
+        mapsSent += 1
+        game.connectivity.sendWorldMap(data)
+    }
+
+    // Guest side: run the session from the host's map. Relocalization puts the
+    // camera in the host's world frame, so pose broadcasts compare directly.
+    private func applyWorldMap(_ archived: Data) {
+        guard let game, !game.isHost, !worldMapApplied, let view = sceneView else { return }
+        guard let map = (try? NSKeyedUnarchiver.unarchivedObject(ofClass: ARWorldMap.self, from: archived))
+                ?? (NSKeyedUnarchiver.unarchiveObject(with: archived) as? ARWorldMap)
+        else { return }
+        worldMapApplied = true
+
+        let config = ARWorldTrackingConfiguration()
+        config.planeDetection = [.horizontal]
+        config.environmentTexturing = .automatic
+        config.worldAlignment = .gravity
+        config.isCollaborationEnabled = true
+        config.initialWorldMap = map
+        view.session.run(config, options: [.resetTracking, .removeExistingAnchors])
+
+        // A session reset swaps the point-of-view node; re-hang the weapon on
+        // the new one next frame or the gun vanishes after relocalizing.
+        rigBuilt = false
+        rigNode?.removeFromParentNode()
+        rigNode = nil
+        swayNode = nil
+        kickNode = nil
+        muzzleNode = nil
+        flashNode = nil
     }
 
     private func applyCollaboration(_ archived: Data) {
         guard let sceneView else { return }
-        guard let data = try? NSKeyedUnarchiver.unarchivedObject(
+        guard let data = (try? NSKeyedUnarchiver.unarchivedObject(
             ofClass: ARSession.CollaborationData.self,
             from: archived
-        ) else { return }
+        )) ?? (NSKeyedUnarchiver.unarchiveObject(with: archived) as? ARSession.CollaborationData)
+        else { return }
         sceneView.session.update(with: data)
     }
 
@@ -261,27 +348,25 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
         let origin = position(m)
         let dir = forward(m)
         let team = game.myTeam
-        // Physical torso+head radius in metres, converted to an angle per target.
-        // Aim mode tightens the weapon; hip fire stays deliberately generous.
-        let radius: Float = game.aiming ? 1.25 : 0.95
+        // Ray-to-target distance, not an aim cone. The opponent's pose is their
+        // iPad (chest-to-face height), so a ray that passes within this radius
+        // counts as a tag. Hip fire stays generous, aim mode tightens it.
+        let radius: Float = game.aiming ? 1.0 : 1.25
         let maxDistance = Float(GameModel.maxHitDistance)
 
-        var best: (hit: Hit, angle: Float)?
+        var best: (hit: Hit, along: Float)?
 
         for entry in game.roster where entry.team != team && entry.id != game.myID {
             guard let targetMatrix = game.poses[entry.id], game.isAlive(entry.id) else { continue }
             let target = position(targetMatrix)
-            let distance = simd_distance(origin, target)
-            guard distance > 0.4, distance < maxDistance else { continue }
+            let toTarget = target - origin
+            let along = simd_dot(toTarget, dir)
+            guard along > 0.3, along < maxDistance else { continue }
+            let perpendicular = simd_length(toTarget - dir * along)
+            guard perpendicular < radius else { continue }
 
-            let toTarget = simd_normalize(target - origin)
-            let angle = acos(min(1, max(-1, simd_dot(toTarget, dir))))
-            // Cap the cone so a 2 m tag does not become a 30-degree magnet.
-            let tolerance = min(atan2(radius, max(distance, 0.5)), 0.12)
-            guard angle < tolerance else { continue }
-
-            if best == nil || angle < best!.angle {
-                best = (Hit(playerID: entry.id, distance: distance, point: target), angle)
+            if best == nil || along < best!.along {
+                best = (Hit(playerID: entry.id, distance: along, point: target), along)
             }
         }
 

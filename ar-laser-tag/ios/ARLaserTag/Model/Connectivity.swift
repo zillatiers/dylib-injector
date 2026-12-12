@@ -20,6 +20,7 @@ final class Connectivity: NSObject, ObservableObject {
 
     var onMessage: ((NetMessage, String?) -> Void)?
     var onCollaborationData: ((Data) -> Void)?
+    var onWorldMap: ((Data) -> Void)?
     var onPeersChanged: (() -> Void)?
     var onConnectedToHost: (() -> Void)?
 
@@ -28,6 +29,14 @@ final class Connectivity: NSObject, ObservableObject {
     private var advertiser: MCNearbyServiceAdvertiser?
     private var browser: MCNearbyServiceBrowser?
     private var relay = false
+
+    // AR world map transfer: host archives one map, splits it into chunks that
+    // stay under MCSession's comfortable message size, guests reassemble.
+    private var mapChunks: [Data?] = []
+    private var mapReceived = 0
+    private var mapTotal = 0
+    private let mapChunkSize = 48 * 1024
+    private let mapCap = 40 * 1024 * 1024
 
     // MARK: lifecycle
 
@@ -76,6 +85,9 @@ final class Connectivity: NSObject, ObservableObject {
         isBrowsing = false
         discovered = []
         connectedPeers = []
+        mapChunks = []
+        mapReceived = 0
+        mapTotal = 0
     }
 
     // MARK: sending
@@ -88,17 +100,62 @@ final class Connectivity: NSObject, ObservableObject {
         try? session.send(payload, toPeers: session.connectedPeers, with: reliable ? .reliable : .unreliable)
     }
 
-    func sendCollaboration(_ data: Data) {
+    func sendCollaboration(_ data: Data, reliable: Bool = true) {
         guard let session, !session.connectedPeers.isEmpty else { return }
         var payload = Data([0x02])
         payload.append(data)
-        // ARKit collaboration data must arrive intact; reliable is the price.
-        try? session.send(payload, toPeers: session.connectedPeers, with: .reliable)
+        // Critical packets (world merge) must arrive intact. Routine sync rides
+        // unreliable so it never queues ahead of pose/hit traffic on a busy link.
+        try? session.send(payload, toPeers: session.connectedPeers, with: reliable ? .reliable : .unreliable)
     }
 
     func join(_ game: DiscoveredGame) {
         guard let browser, let session else { return }
         browser.invitePeer(game.peer, to: session, withContext: nil, timeout: 15)
+    }
+
+    // 0x03 channel: one AR world map, chunked. Reliable and ordered is worth
+    // the few hundred ms; a truncated map is useless.
+    func sendWorldMap(_ data: Data) {
+        guard let session, !session.connectedPeers.isEmpty,
+              data.count > 0, data.count <= mapCap else { return }
+        let total = (data.count + mapChunkSize - 1) / mapChunkSize
+        guard total <= Int(UInt16.max) else { return }
+        for index in 0..<total {
+            let start = index * mapChunkSize
+            let end = min(start + mapChunkSize, data.count)
+            var payload = Data([0x03])
+            payload.append(contentsOf: [UInt8(index & 0xFF), UInt8((index >> 8) & 0xFF)])
+            payload.append(contentsOf: [UInt8(total & 0xFF), UInt8((total >> 8) & 0xFF)])
+            payload.append(data.subdata(in: start..<end))
+            try? session.send(payload, toPeers: session.connectedPeers, with: .reliable)
+        }
+    }
+
+    private func handleMapChunk(index: Int, total: Int, chunk: Data) {
+        guard total > 0, total <= 4096, index >= 0, index < total else { return }
+        if mapChunks.count != total {
+            mapChunks = Array<Data?>(repeating: nil, count: total)
+            mapTotal = total
+            mapReceived = 0
+        }
+        guard index < mapChunks.count, mapChunks[index] == nil else { return }
+        mapChunks[index] = chunk
+        mapReceived += 1
+        guard mapReceived == mapTotal else { return }
+
+        var full = Data()
+        for part in mapChunks {
+            guard let part else { return }
+            full.append(part)
+        }
+        mapChunks = []
+        mapTotal = 0
+        mapReceived = 0
+        guard full.count <= mapCap else { return }
+        DispatchQueue.main.async {
+            self.onWorldMap?(full)
+        }
     }
 
     private func rebroadcast(_ data: Data, except peer: MCPeerID, reliable: Bool) {
@@ -138,6 +195,12 @@ extension Connectivity: MCSessionDelegate {
             DispatchQueue.main.async {
                 self.onCollaborationData?(body)
             }
+        case 0x03:
+            guard body.count > 4 else { return }
+            let bytes = [UInt8](body.prefix(4))
+            let index = Int(bytes[0]) | (Int(bytes[1]) << 8)
+            let total = Int(bytes[2]) | (Int(bytes[3]) << 8)
+            self.handleMapChunk(index: index, total: total, chunk: Data(body.dropFirst(4)))
         default:
             break
         }

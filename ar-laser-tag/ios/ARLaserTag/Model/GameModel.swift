@@ -62,6 +62,7 @@ final class GameModel: ObservableObject {
 
     // AR sync
     @Published var poses: [String: simd_float4x4] = [:]
+    @Published var lastOpponentPose = Date.distantPast
 
     let connectivity = Connectivity()
 
@@ -77,6 +78,7 @@ final class GameModel: ObservableObject {
     private var deliberateLeave = false
 
     var onCollabData: ((Data) -> Void)?
+    var onWorldMapData: ((Data) -> Void)?
 
     init() {
         connectivity.onMessage = { [weak self] msg, peerName in
@@ -86,10 +88,13 @@ final class GameModel: ObservableObject {
             self?.handlePeersChanged()
         }
         connectivity.onConnectedToHost = { [weak self] in
-            self?.sendHello()
+            self?.sendHello(force: true)
         }
         connectivity.onCollaborationData = { [weak self] data in
             self?.onCollabData?(data)
+        }
+        connectivity.onWorldMap = { [weak self] data in
+            self?.onWorldMapData?(data)
         }
         connectivity.$discovered
             .receive(on: RunLoop.main)
@@ -242,7 +247,11 @@ final class GameModel: ObservableObject {
 
     // MARK: - networking glue
 
-    private func sendHello() {
+    private var lastHelloAt = Date.distantPast
+
+    private func sendHello(force: Bool = false) {
+        if !force, Date().timeIntervalSince(lastHelloAt) < 2 { return }
+        lastHelloAt = Date()
         var msg = NetMessage(t: "hello")
         msg.id = myID
         msg.name = myName
@@ -289,6 +298,7 @@ final class GameModel: ObservableObject {
         case "roster":
             if let players = m.players, !isHost {
                 roster = players
+                if !roster.contains(where: { $0.id == myID }) { sendHello() }
             }
 
         case "start":
@@ -296,6 +306,7 @@ final class GameModel: ObservableObject {
                 if let players = m.players, !players.isEmpty {
                     roster = players
                 }
+                if !roster.contains(where: { $0.id == myID }) { sendHello() }
                 phase = .playing
                 poses = [:]
                 resetSelf()
@@ -305,6 +316,7 @@ final class GameModel: ObservableObject {
         case "pose":
             if let id = m.id, let floats = m.matrix, let matrix = simd_float4x4(floats: floats) {
                 poses[id] = matrix
+                if id != myID { lastOpponentPose = Date() }
             }
 
         case "hitRequest":
@@ -540,6 +552,6 @@ final class GameModel: ObservableObject {
     func teammate(of team: Int) -> Bool { team == self.myTeam }
 
     var myTeam: Int {
-        roster.first(where: { $0.id == myID })?.team ?? 0
+        roster.first(where: { $0.id == myID })?.team ?? (isHost ? 0 : 1)
     }
 }

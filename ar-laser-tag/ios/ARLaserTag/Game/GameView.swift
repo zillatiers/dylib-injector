@@ -16,31 +16,28 @@ struct ARViewContainer: UIViewRepresentable {
 
 struct GameView: View {
     @EnvironmentObject var game: GameModel
-    @StateObject private var ar = ARController()
+    @ObservedObject var ar: ARController
     @State private var showMenu = false
     @State private var showHitmarker = false
+    @State private var linkFresh = false
 
     var body: some View {
-        ZStack {
-            ARViewContainer(controller: ar)
-                .ignoresSafeArea()
-
-            hud
-        }
-        .onAppear { ar.attach(to: game) }
-        .onDisappear { ar.stop() }
-        .onReceive(game.$hitMarkerCounter.dropFirst()) { _ in
-            withAnimation(.easeOut(duration: 0.04)) { showHitmarker = true }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                withAnimation(.easeOut(duration: 0.15)) { showHitmarker = false }
+        hud
+            .onReceive(game.$hitMarkerCounter.dropFirst()) { _ in
+                withAnimation(.easeOut(duration: 0.04)) { showHitmarker = true }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                    withAnimation(.easeOut(duration: 0.15)) { showHitmarker = false }
+                }
             }
-        }
-        .statusBarHidden(true)
-        .sheet(isPresented: $showMenu) {
-            menuSheet
-                .presentationDetents([.height(240)])
-                .presentationDragIndicator(.visible)
-        }
+            .onReceive(Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()) { _ in
+                linkFresh = Date().timeIntervalSince(game.lastOpponentPose) < 2.0
+            }
+            .statusBarHidden(true)
+            .sheet(isPresented: $showMenu) {
+                menuSheet
+                    .presentationDetents([.height(240)])
+                    .presentationDragIndicator(.visible)
+            }
     }
 
     // MARK: - HUD
@@ -121,6 +118,7 @@ struct GameView: View {
                 .buttonStyle(.plain)
 
                 hpChip
+                linkChip
                 Spacer()
             }
 
@@ -141,6 +139,21 @@ struct GameView: View {
                 .foregroundColor(Theme.text)
         }
         .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .panel(radius: 12)
+    }
+
+    private var linkChip: some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(linkFresh ? Theme.accent : Theme.danger)
+                .frame(width: 7, height: 7)
+            Text(linkFresh ? "LINK" : "NO LINK")
+                .font(.system(size: 9, weight: .heavy))
+                .tracking(1)
+                .foregroundColor(linkFresh ? Theme.accent : Theme.dim)
+        }
+        .padding(.horizontal, 10)
         .padding(.vertical, 9)
         .panel(radius: 12)
     }
