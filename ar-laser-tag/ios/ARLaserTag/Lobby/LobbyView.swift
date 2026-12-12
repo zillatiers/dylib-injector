@@ -2,8 +2,10 @@ import SwiftUI
 import Foundation
 
 struct LobbyView: View {
+    @ObservedObject var ar: ARController
     @EnvironmentObject var game: GameModel
     @State private var name: String = UserDefaults.standard.string(forKey: "playerName") ?? ""
+    @State private var showScan = false
 
     var body: some View {
         ZStack {
@@ -26,6 +28,10 @@ struct LobbyView: View {
                 footer
             }
             .padding(.vertical, 30)
+        }
+        .fullScreenCover(isPresented: $showScan) {
+            BodyScanView(ar: ar)
+                .environmentObject(game)
         }
     }
 
@@ -91,6 +97,39 @@ struct LobbyView: View {
                     game.browse(named: name)
                 } label: {
                     secondaryLabel("Find games", icon: "magnifyingglass")
+                }
+                .buttonStyle(.plain)
+            }
+
+            Divider()
+                .background(Theme.stroke)
+
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("HIT BOX")
+                        .font(.system(size: 10, weight: .bold))
+                        .tracking(1.6)
+                        .foregroundColor(Theme.dim)
+                    Text(game.myBody.scanned
+                         ? "scanned · \(game.myBody.summary)"
+                         : "not scanned · default body")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(game.myBody.scanned ? Theme.accent : Theme.text.opacity(0.8))
+                }
+                Spacer()
+                Button {
+                    showScan = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "viewfinder")
+                        Text(game.myBody.scanned ? "Rescan" : "Scan body")
+                            .font(.system(size: 12, weight: .bold))
+                    }
+                    .foregroundColor(.black.opacity(0.85))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(Theme.accent)
+                    .clipShape(Capsule())
                 }
                 .buttonStyle(.plain)
             }

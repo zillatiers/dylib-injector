@@ -64,6 +64,12 @@ final class GameModel: ObservableObject {
     @Published var poses: [String: simd_float4x4] = [:]
     @Published var lastOpponentPose = Date.distantPast
 
+    // Physical hit volumes. `myBody` is this player's scan; `bodyProfiles` is
+    // what every peer told us theirs is. A shot is tested against the scanned
+    // shape, never against a sphere around the other iPad.
+    @Published var myBody = BodyProfile.load()
+    @Published var bodyProfiles: [String: BodyProfile] = [:]
+
     let connectivity = Connectivity()
 
     // host-only bookkeeping
@@ -73,6 +79,10 @@ final class GameModel: ObservableObject {
     private var deadUntil: [String: Date] = [:]
     private var lastShotAt: [String: Date] = [:]
     private var peerToPlayer: [String: String] = [:]
+    // When each opponent pose landed. A pose older than a couple of heartbeats
+    // is a ghost: the peer is gone, and shooting at where it used to be must
+    // not count as a hit.
+    private var posesAt: [String: Date] = [:]
     private var hostTimer: Timer?
     private var cancellables = Set<AnyCancellable>()
     private var deliberateLeave = false
@@ -146,6 +156,7 @@ final class GameModel: ObservableObject {
         phase = .lobby
         roster = []
         poses = [:]
+        posesAt = [:]
         hpFor = [:]
         killsFor = [:]
         deathsFor = [:]
@@ -180,6 +191,7 @@ final class GameModel: ObservableObject {
     func startMatch() {
         guard isHost else { return }
         Diag.log("match start roster=\(roster.count) peers=\(connectivity.connectedPeers.count)")
+        publishBody()
         startMatchInternal()
         var msg = NetMessage(t: "start")
         msg.remaining = Self.matchSeconds
@@ -256,6 +268,7 @@ final class GameModel: ObservableObject {
         var msg = NetMessage(t: "hello")
         msg.id = myID
         msg.name = myName
+        msg.body = myBody
         connectivity.send(msg)
     }
 
@@ -268,6 +281,8 @@ final class GameModel: ObservableObject {
             for (peerName, playerID) in Array(peerToPlayer) where !peerNames.contains(peerName) {
                 roster.removeAll { $0.id == playerID }
                 peerToPlayer.removeValue(forKey: peerName)
+                poses.removeValue(forKey: playerID)
+                posesAt.removeValue(forKey: playerID)
                 changed = true
             }
             if changed { broadcastRoster() }
@@ -275,6 +290,7 @@ final class GameModel: ObservableObject {
             phase = .lobby
             roster = []
             poses = [:]
+            posesAt = [:]
             resetSelf()
         }
     }
@@ -290,16 +306,23 @@ final class GameModel: ObservableObject {
         case "hello":
             guard isHost, let id = m.id, let name = m.name else { return }
             if let peerName { peerToPlayer[peerName.trimmingCharacters(in: .whitespaces)] = id }
+            if let body = m.body { bodyProfiles[id] = body }
             if !roster.contains(where: { $0.id == id }) {
                 let team = roster.count % 2
                 roster.append(RosterEntry(id: id, name: name, team: team, isHost: false))
             }
             broadcastRoster()
+            publishBody()
 
         case "roster":
             if let players = m.players, !isHost {
                 roster = players
                 if !roster.contains(where: { $0.id == myID }) { sendHello() }
+            }
+
+        case "body":
+            if let id = m.id, let body = m.body, id != myID {
+                bodyProfiles[id] = body
             }
 
         case "start":
@@ -312,11 +335,13 @@ final class GameModel: ObservableObject {
                 poses = [:]
                 resetSelf()
                 remaining = m.remaining ?? Self.matchSeconds
+                publishBody()
             }
 
         case "pose":
             if let id = m.id, let floats = m.matrix, let matrix = simd_float4x4(floats: floats) {
                 poses[id] = matrix
+                posesAt[id] = Date()
                 if id != myID { lastOpponentPose = Date() }
             }
 
@@ -535,6 +560,32 @@ final class GameModel: ObservableObject {
     }
 
     // MARK: - ar helpers
+
+    // A pose only counts while it is fresh. Two heartbeats of silence means the
+    // peer is gone or stalled, and its last known spot is not a legal target.
+    func livePose(_ id: String, maxAge: TimeInterval = 1.2) -> simd_float4x4? {
+        guard let at = posesAt[id], Date().timeIntervalSince(at) <= maxAge else { return nil }
+        return poses[id]
+    }
+
+    func bodyProfile(for id: String) -> BodyProfile {
+        if id == myID { return myBody }
+        return bodyProfiles[id] ?? .standard
+    }
+
+    func saveBody(_ profile: BodyProfile) {
+        myBody = profile
+        profile.save()
+        Diag.log("body saved w=\(profile.shoulderWidth) d=\(profile.chestDepth) h=\(profile.height)")
+        publishBody()
+    }
+
+    func publishBody() {
+        var msg = NetMessage(t: "body")
+        msg.id = myID
+        msg.body = myBody
+        connectivity.send(msg)
+    }
 
     func broadcastPose(_ matrix: simd_float4x4) {
         guard phase == .playing else { return }

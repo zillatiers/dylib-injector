@@ -26,7 +26,7 @@ struct RootView: View {
                 .ignoresSafeArea()
 
             if game.phase == .lobby {
-                LobbyView()
+                LobbyView(ar: ar)
             } else {
                 GameView(ar: ar)
             }

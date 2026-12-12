@@ -36,6 +36,8 @@ struct NetMessage: Codable {
     var byName: String? = nil
     var remaining: Double? = nil
     var scores: [ScoreEntry]? = nil
+    // Body volume this peer wants shots resolved against.
+    var body: BodyProfile? = nil
 
     init(t: String) {
         self.t = t

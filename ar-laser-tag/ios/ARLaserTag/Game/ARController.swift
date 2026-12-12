@@ -26,6 +26,10 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
     private var cancellables = Set<AnyCancellable>()
     private var rigBuilt = false
     private var loggedPlayingFrame = false
+    private var baseConfig: ARWorldTrackingConfiguration?
+
+    // The body scan taps every frame while it is open; nil the rest of the time.
+    var onFrame: ((ARFrame) -> Void)?
 
     // MARK: - setup
 
@@ -74,8 +78,23 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
         config.isCollaborationEnabled = true
         view.session.run(config, options: [.resetTracking, .removeExistingAnchors])
 
+        baseConfig = config
         sceneView = view
         return view
+    }
+
+    // Person segmentation is only switched on for the body scan. Same config
+    // object, same configuration type, so ARKit keeps tracking and the
+    // collaborative merge instead of starting over.
+    func setSegmentation(_ on: Bool) {
+        guard let view = sceneView, let config = baseConfig else { return }
+        guard ARWorldTrackingConfiguration.supportsFrameSemantics(.personSegmentation) else { return }
+
+        var semantics: ARConfiguration.FrameSemantics = []
+        if on { semantics.insert(.personSegmentation) }
+        guard config.frameSemantics != semantics else { return }
+        config.frameSemantics = semantics
+        view.session.run(config, options: [])
     }
 
     func stop() {
@@ -85,6 +104,7 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
     // MARK: - ARSessionDelegate
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
+        onFrame?(frame)
         guard let game, game.phase == .playing else {
             loggedPlayingFrame = false
             return
@@ -276,25 +296,26 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
         let origin = position(m)
         let dir = forward(m)
         let team = game.myTeam
-        // Ray-to-target distance, not an aim cone. The opponent's pose is their
-        // iPad (chest-to-face height), so a ray that passes within this radius
-        // counts as a tag. Hip fire stays generous, aim mode tightens it.
-        let radius: Float = game.aiming ? 1.0 : 1.25
+        // Hip fire gets a small forgiveness margin; aiming is exact.
+        let scale: Float = game.aiming ? 1.0 : 1.15
         let maxDistance = Float(GameModel.maxHitDistance)
 
         var best: (hit: Hit, along: Float)?
 
         for entry in game.roster where entry.team != team && entry.id != game.myID {
-            guard let targetMatrix = game.poses[entry.id], game.isAlive(entry.id) else { continue }
-            let target = position(targetMatrix)
-            let toTarget = target - origin
-            let along = simd_dot(toTarget, dir)
-            guard along > 0.3, along < maxDistance else { continue }
-            let perpendicular = simd_length(toTarget - dir * along)
-            guard perpendicular < radius else { continue }
+            guard let targetPose = game.livePose(entry.id), game.isAlive(entry.id) else { continue }
+            let profile = game.bodyProfile(for: entry.id)
+            guard let along = bodyIntersection(
+                origin: origin,
+                direction: dir,
+                pose: targetPose,
+                profile: profile,
+                scale: scale
+            ) else { continue }
+            guard along > 0.4, along < maxDistance else { continue }
 
             if best == nil || along < best!.along {
-                best = (Hit(playerID: entry.id, distance: along, point: target), along)
+                best = (Hit(playerID: entry.id, distance: along, point: origin + dir * along), along)
             }
         }
 
@@ -303,6 +324,117 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
             return nil
         }
         return hit
+    }
+
+    // Ray against the player's actual body: a torso box under the device and a
+    // head sphere above it. A shot that does not pass through that volume is a
+    // miss, no matter how close it passes to the iPad.
+    private func bodyIntersection(
+        origin: SIMD3<Float>,
+        direction: SIMD3<Float>,
+        pose: simd_float4x4,
+        profile: BodyProfile,
+        scale: Float
+    ) -> Float? {
+        let cameraForward = forward(pose)
+        var flat = SIMD3<Float>(cameraForward.x, 0, cameraForward.z)
+        if simd_length(flat) < 0.001 { flat = SIMD3<Float>(0, 0, -1) }
+        let facing = simd_normalize(flat)
+
+        let up = SIMD3<Float>(0, 1, 0)
+        let right = simd_normalize(simd_cross(up, facing))
+
+        let device = position(pose)
+        let chestCenter = device
+            - facing * BodyProfile.bodyBack
+            - up * BodyProfile.chestDrop
+
+        let extents = SIMD3<Float>(
+            profile.halfWidth * scale,
+            profile.halfHeight,
+            profile.halfDepth * scale
+        )
+
+        var nearest: Float?
+
+        if let t = boxEntry(
+            origin: origin,
+            direction: direction,
+            center: chestCenter,
+            right: right,
+            up: up,
+            forward: facing,
+            extents: extents
+        ), t > 0 {
+            nearest = t
+        }
+
+        let headCenter = chestCenter + up * (profile.halfHeight + BodyProfile.headRadius * BodyProfile.headLift)
+        if let t = sphereEntry(
+            origin: origin,
+            direction: direction,
+            center: headCenter,
+            radius: BodyProfile.headRadius * max(1, scale)
+        ), t > 0 {
+            nearest = min(nearest ?? t, t)
+        }
+
+        return nearest
+    }
+
+    // Slab test in the box's own frame. Returns entry distance along the ray.
+    private func boxEntry(
+        origin: SIMD3<Float>,
+        direction: SIMD3<Float>,
+        center: SIMD3<Float>,
+        right: SIMD3<Float>,
+        up: SIMD3<Float>,
+        forward: SIMD3<Float>,
+        extents: SIMD3<Float>
+    ) -> Float? {
+        let d = origin - center
+        let localOrigin = SIMD3<Float>(simd_dot(d, right), simd_dot(d, up), simd_dot(d, forward))
+        let localDir = SIMD3<Float>(simd_dot(direction, right), simd_dot(direction, up), simd_dot(direction, forward))
+
+        var tMin: Float = 0
+        var tMax: Float = .greatestFiniteMagnitude
+
+        for axis in 0..<3 {
+            let o = localOrigin[axis]
+            let dir = localDir[axis]
+            let extent = extents[axis]
+
+            if abs(dir) < 1e-6 {
+                if abs(o) > extent { return nil }
+                continue
+            }
+            let inv = 1 / dir
+            var t1 = (-extent - o) * inv
+            var t2 = (extent - o) * inv
+            if t1 > t2 { swap(&t1, &t2) }
+            tMin = max(tMin, t1)
+            tMax = min(tMax, t2)
+            if tMin > tMax { return nil }
+        }
+        return tMin
+    }
+
+    private func sphereEntry(
+        origin: SIMD3<Float>,
+        direction: SIMD3<Float>,
+        center: SIMD3<Float>,
+        radius: Float
+    ) -> Float? {
+        let oc = origin - center
+        let b = simd_dot(oc, direction)
+        let c = simd_dot(oc, oc) - radius * radius
+        let disc = b * b - c
+        guard disc >= 0 else { return nil }
+        let root = sqrt(disc)
+        let near = -b - root
+        if near > 0 { return near }
+        let far = -b + root
+        return far > 0 ? far : nil
     }
 
     private func isBlocked(from origin: SIMD3<Float>, direction: SIMD3<Float>, targetDistance: Float) -> Bool {
