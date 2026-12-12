@@ -1,19 +1,18 @@
 import Foundation
 import ARKit
 import Combine
-import CoreVideo
-import UIKit
 import simd
 
 // The body scan. The player props the iPad up, stands 2–3 m in front of it,
-// and turns their front to the camera, then their back. ARKit feature points
-// that fall inside the person-segmentation mask are kept, and the cross-section
-// of that cloud becomes the player's hit volume. Runs on the existing session —
-// no second ARKit session, no config swap between phases.
+// turns their front to the camera, then their back. ARKit feature points that
+// sit inside a forward cone and close to the camera are kept; the cross-section
+// of the densest cluster becomes the player's hit volume. Runs on the existing
+// session — no second ARKit session, no config swap between phases, no
+// person-segmentation semantics (not in the current SDK).
 //
 // Why this exists: the iPad pose alone says where a player stands, not how wide
-// they are. Without a body volume, the hit test degenerates into a sphere around
-// the device and every stray shot lands.
+// they are. Without a measured body, the hit test degenerates into a sphere
+// around the device and every stray shot lands.
 final class BodyScanController: ObservableObject {
     enum Stage: Equatable {
         case idle
@@ -31,8 +30,9 @@ final class BodyScanController: ObservableObject {
     @Published var message: String = ""
 
     private weak var ar: ARController?
-    private var points: [SIMD3<Float>] = []       // inside the person mask
-    private var loosePoints: [SIMD3<Float>] = []  // fall back: anything close
+    private var points: [SIMD3<Float>] = []
+    private var cameraOrigin = SIMD3<Float>(repeating: 0)
+    private var cameraForward = SIMD3<Float>(0, 0, -1)
     private var startedAt = Date()
     private var frameTick = 0
 
@@ -42,14 +42,13 @@ final class BodyScanController: ObservableObject {
     private let turnSeconds = 4.0
     private var totalSeconds: Double { countdownSeconds + passSeconds * 2 + turnSeconds }
 
-    private let maxPoints = 40_000
+    private let maxPoints = 60_000
 
     // MARK: control
 
     func begin(with ar: ARController) {
         self.ar = ar
         points.removeAll(keepingCapacity: true)
-        loosePoints.removeAll(keepingCapacity: true)
         frameTick = 0
         pointCount = 0
         progress = 0
@@ -58,7 +57,6 @@ final class BodyScanController: ObservableObject {
         startedAt = Date()
         stage = .countdown
         Diag.log("scan begin")
-        ar.setSegmentation(true)
         ar.onFrame = { [weak self] frame in
             self?.consume(frame)
         }
@@ -114,66 +112,43 @@ final class BodyScanController: ObservableObject {
 
     private func harvest(_ frame: ARFrame) {
         frameTick += 1
-        // 30 Hz is plenty; the cloud fills fast and we do not want to spend the
-        // whole scan walking 5k points per frame.
+        // 30 Hz is plenty; the cloud fills fast and we do not want to walk
+        // five thousand points per frame.
         guard frameTick % 2 == 0 else { return }
 
         let camera = frame.camera
-        let camPos = SIMD3<Float>(
-            camera.transform.columns.3.x,
-            camera.transform.columns.3.y,
-            camera.transform.columns.3.z
-        )
-        // 4:3 rear camera in landscape, matching the AR view.
-        let viewport = CGSize(width: 1000, height: 750)
+        let t = camera.transform
+        let origin = SIMD3<Float>(t.columns.3.x, t.columns.3.y, t.columns.3.z)
+        let rawForward = SIMD3<Float>(-t.columns.2.x, -t.columns.2.y, -t.columns.2.z)
+        var flatForward = SIMD3<Float>(rawForward.x, 0, rawForward.z)
+        if simd_length(flatForward) < 0.001 { flatForward = SIMD3<Float>(0, 0, -1) }
+        flatForward = simd_normalize(flatForward)
 
-        var maskBase: UnsafeMutableRawPointer?
-        var maskWidth = 0
-        var maskHeight = 0
-        var maskRowBytes = 0
-        let mask = frame.segmentationMask
-        if let mask {
-            CVPixelBufferLockBaseAddress(mask, .readOnly)
-            maskBase = CVPixelBufferGetBaseAddress(mask)
-            maskWidth = CVPixelBufferGetWidth(mask)
-            maskHeight = CVPixelBufferGetHeight(mask)
-            maskRowBytes = CVPixelBufferGetBytesPerRow(mask)
-        }
-        defer {
-            if let mask {
-                CVPixelBufferUnlockBaseAddress(mask, .readOnly)
-            }
-        }
+        cameraOrigin = origin
+        cameraForward = flatForward
 
         let cloud = frame.rawFeaturePoints?.points ?? []
         for point in cloud {
-            let offset = point - camPos
+            let offset = point - origin
             let distance = simd_length(offset)
-            guard distance > 0.5, distance < 5.0 else { continue }
+            guard distance > 0.6, distance < 4.5 else { continue }
 
-            if loosePoints.count < maxPoints {
-                loosePoints.append(point)
-            }
+            // Forward cone: the player stands in front of the propped iPad.
+            let flat = SIMD3<Float>(offset.x, 0, offset.z)
+            let flatLength = simd_length(flat)
+            guard flatLength > 0.2 else { continue }
+            let alignment = simd_dot(flat / flatLength, flatForward)
+            guard alignment > 0.76 else { continue }   // about ±40°
 
-            if let base = maskBase, maskWidth > 0, maskHeight > 0 {
-                let projected = camera.projectPoint(point, orientation: .landscapeRight, viewportSize: viewport)
-                let nx = Float(projected.x / viewport.width)
-                let ny = Float(projected.y / viewport.height)
-                guard nx > 0, nx < 1, ny > 0, ny < 1 else { continue }
-                let mx = min(maskWidth - 1, max(0, Int(nx * Float(maskWidth))))
-                let my = min(maskHeight - 1, max(0, Int(ny * Float(maskHeight))))
-                let value = base.advanced(by: my * maskRowBytes + mx)
-                    .assumingMemoryBound(to: UInt8.self).pointee
-                guard value > 128 else { continue }
-                if points.count < maxPoints {
-                    points.append(point)
-                }
-            }
+            // Human height band around the camera.
+            guard abs(offset.y) < 1.9 else { continue }
+
+            points.append(point)
+            if points.count >= maxPoints { break }
         }
 
-        let total = points.isEmpty ? loosePoints.count : points.count
-        if total != pointCount {
-            pointCount = total
+        if pointCount != points.count {
+            pointCount = points.count
         }
     }
 
@@ -181,45 +156,60 @@ final class BodyScanController: ObservableObject {
 
     private func finish(cancelled: Bool) {
         ar?.onFrame = nil
-        // Leaving the frame callback before touching the session config.
-        DispatchQueue.main.async { [weak self] in
-            self?.ar?.setSegmentation(false)
-        }
 
         if cancelled {
             Diag.log("scan cancel")
             stage = .idle
             points.removeAll()
-            loosePoints.removeAll()
             pointCount = 0
             progress = 0
             return
         }
 
-        let captured = fit(points) ?? fit(loosePoints)
+        let captured = fit(points)
         if let captured {
             sample = captured
             stage = .result
             message = ""
-            Diag.log("scan ok w=\(captured.shoulderWidth) d=\(captured.chestDepth) h=\(captured.height) masked=\(points.count) loose=\(loosePoints.count)")
+            Diag.log("scan ok w=\(captured.shoulderWidth) d=\(captured.chestDepth) h=\(captured.height) pts=\(points.count)")
         } else {
             sample = nil
             stage = .result
             message = "Not enough of you in view. Stand 2–3 m back, full body in frame, then scan again."
-            Diag.log("scan empty masked=\(points.count) loose=\(loosePoints.count)")
+            Diag.log("scan empty pts=\(points.count)")
         }
         progress = 1
+    }
+
+    // Keep the nearest dense cluster: the person stands closer to the propped
+    // iPad than the wall behind them, so a distance percentile plus a horizontal
+    // recentre strips the room out of the cloud.
+    private func focus(_ cloud: [SIMD3<Float>]) -> [SIMD3<Float>] {
+        let distances = cloud.map { simd_length($0 - cameraOrigin) }.sorted()
+        let cutoffIndex = min(distances.count - 1, Int(Double(distances.count) * 0.45))
+        let cutoff = distances[cutoffIndex] + 0.9
+        var near = cloud.filter { simd_length($0 - cameraOrigin) <= cutoff }
+        guard near.count >= 100 else { return near }
+
+        let xs = near.map { $0.x }.sorted()
+        let zs = near.map { $0.z }.sorted()
+        let centerX = xs[xs.count / 2]
+        let centerZ = zs[zs.count / 2]
+        near = near.filter { abs($0.x - centerX) < 0.8 && abs($0.z - centerZ) < 0.8 }
+        return near
     }
 
     // Fit a torso cross-section from the cloud: principal axis across the
     // shoulders gives width, the minor axis gives chest depth.
     private func fit(_ cloud: [SIMD3<Float>]) -> BodyProfile? {
         guard cloud.count >= 150 else { return nil }
+        let focused = focus(cloud)
+        guard focused.count >= 120 else { return nil }
 
-        let ys = cloud.map { $0.y }
+        let ys = focused.map { $0.y }
         let yLo = percentile(ys, 0.15)
         let yHi = percentile(ys, 0.85)
-        let band = cloud.filter { $0.y >= yLo && $0.y <= yHi }
+        let band = focused.filter { $0.y >= yLo && $0.y <= yHi }
         guard band.count >= 100 else { return nil }
 
         var cx: Float = 0

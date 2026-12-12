@@ -26,7 +26,6 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
     private var cancellables = Set<AnyCancellable>()
     private var rigBuilt = false
     private var loggedPlayingFrame = false
-    private var baseConfig: ARWorldTrackingConfiguration?
 
     // The body scan taps every frame while it is open; nil the rest of the time.
     var onFrame: ((ARFrame) -> Void)?
@@ -78,23 +77,8 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
         config.isCollaborationEnabled = true
         view.session.run(config, options: [.resetTracking, .removeExistingAnchors])
 
-        baseConfig = config
         sceneView = view
         return view
-    }
-
-    // Person segmentation is only switched on for the body scan. Same config
-    // object, same configuration type, so ARKit keeps tracking and the
-    // collaborative merge instead of starting over.
-    func setSegmentation(_ on: Bool) {
-        guard let view = sceneView, let config = baseConfig else { return }
-        guard ARWorldTrackingConfiguration.supportsFrameSemantics(.personSegmentation) else { return }
-
-        var semantics: ARConfiguration.FrameSemantics = []
-        if on { semantics.insert(.personSegmentation) }
-        guard config.frameSemantics != semantics else { return }
-        config.frameSemantics = semantics
-        view.session.run(config, options: [])
     }
 
     func stop() {
