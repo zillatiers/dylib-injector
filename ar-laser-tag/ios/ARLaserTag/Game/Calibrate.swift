@@ -88,6 +88,24 @@ final class CalibrateController: ObservableObject {
         let device = SIMD3<Float>(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
         let poseDistance = simd_length(device - origin)
 
+        // A point behind the camera projects to a mirrored point in front of
+        // it, so a pair could never confirm while one player faces away. Catch
+        // it and say so instead of printing MISMATCH.
+        let cameraForward = -SIMD3<Float>(
+            camera.transform.columns.2.x,
+            camera.transform.columns.2.y,
+            camera.transform.columns.2.z
+        )
+        guard simd_dot(device - origin, cameraForward) > 0.3 else {
+            busy = false
+            verdictOK = false
+            verdict = "NOT IN VIEW · \(entry.name.uppercased())"
+            detail = "\(entry.name.uppercased())'s iPad is behind or beside the camera."
+            hint = "Turn until \(entry.name.uppercased()) is on screen, then tap again."
+            Diag.log("calibrate \(name(game, game.myID))->\(entry.name) skipped=behind camera")
+            return
+        }
+
         // ARKit's captured image is landscape. This app is landscape-only, so
         // the buffer is already upright on one landscape side and upside down
         // on the other: .up or .down, never the portrait .right. The window
@@ -119,6 +137,10 @@ final class CalibrateController: ObservableObject {
             x: projected.x / oriented.width,
             y: 1 - projected.y / oriented.height
         )
+        // Same point rotated 180° in the image. If the window's landscape side
+        // and the buffer disagree, one of these two is the honest one; the
+        // numbers decide which is in the body box, and the log records it.
+        let flippedPoint = CGPoint(x: 1 - projectedPoint.x, y: 1 - projectedPoint.y)
 
         // Apparent height is measured along the oriented image's vertical
         // axis: sensor y in landscape, sensor x in portrait.
@@ -135,6 +157,7 @@ final class CalibrateController: ObservableObject {
                     entry: entry,
                     persons: persons,
                     projected: projectedPoint,
+                    flipped: flippedPoint,
                     poseDistance: poseDistance,
                     focal: focal,
                     viewportHeight: Float(oriented.height),
@@ -149,6 +172,7 @@ final class CalibrateController: ObservableObject {
         entry: RosterEntry,
         persons: [CGRect],
         projected: CGPoint,
+        flipped: CGPoint,
         poseDistance: Float,
         focal: Float,
         viewportHeight: Float,
@@ -166,10 +190,17 @@ final class CalibrateController: ObservableObject {
             return
         }
 
-        // The person at the crosshair: the image centre. If two people are in
-        // frame, the one the camera is pointed at wins.
+        // Prefer a box that already holds the projected pose point. If none
+        // does, fall back to the one nearest the crosshair, so a bystander at
+        // the edge of frame cannot steal the measurement. A box cut off by the
+        // frame edge measures a body shorter than it is, which inflates the
+        // photographic distance, so wholly visible boxes win.
         let crosshair = CGPoint(x: 0.5, y: 0.5)
-        guard let box = persons.min(by: {
+        let whole = persons.filter { $0.minY > 0.02 && $0.maxY < 0.98 }
+        let pool = whole.isEmpty ? persons : whole
+        let holding = pool.filter { $0.contains(projected) || $0.contains(flipped) }
+        let candidates = holding.isEmpty ? pool : holding
+        guard let box = candidates.min(by: {
             distance($0.midX, $0.midY, crosshair) < distance($1.midX, $1.midY, crosshair)
         }) else { return }
 
@@ -187,15 +218,48 @@ final class CalibrateController: ObservableObject {
         // pixels. Invert for the distance the photograph implies.
         let apparent = focal * personHeight / pixelHeight
         let error = abs(apparent - poseDistance)
-        let inside = box.contains(projected)
-        let ok = inside && error <= 0.5
 
-        detail = String(format: "pose %.1f m · person %.1f m", poseDistance, apparent)
+        // The pose point lands on the chest. Vision can clip the crown or the
+        // feet, and the two height estimates differ by a few centimetres, so
+        // give the box a quarter of its own size before calling a point out.
+        let slack = box.insetBy(dx: -box.width * 0.25, dy: -box.height * 0.25)
+        let inside = slack.contains(projected)
+        let flippedInside = slack.contains(flipped)
+
+        // Distance error scales with range: 30 cm of world offset is noise at
+        // 6 m and a real disagreement at 1 m. Thirty percent of range with a
+        // 90 cm floor keeps the check honest without failing merged worlds.
+        let tolerance = max(0.9, 0.3 * poseDistance)
+        // The projected point is the identity check — is this box the person
+        // whose iPad we measured? When the distances agree tightly, the nearest
+        // box to the crosshair is already the right identity, so a flipped
+        // landscape image cannot hold a good pair hostage.
+        let tight = error <= tolerance * 0.5
+        let ok = error <= tolerance && (inside || flippedInside || tight)
+
+        detail = String(
+            format: "pose %.1f m · person %.1f m · tol %.1f m",
+            poseDistance, apparent, tolerance
+        )
         verdict = ok
             ? "CONFIRMED · \(entry.name.uppercased())"
-            : String(format: "MISMATCH · %@ · %.1f m", entry.name.uppercased(), error)
+            : String(format: "MISMATCH · %@ · %.1f m off", entry.name.uppercased(), error)
         verdictOK = ok
-        hint = ok ? "" : "Both players stand still, wait for the AR worlds to merge, then try again."
+        if ok {
+            hint = ""
+        } else if !inside && !flippedInside {
+            hint = "The pose landed outside \(entry.name.uppercased())'s body on screen. Frame the whole body and tap the name while the crosshair sits on their chest."
+        } else {
+            hint = "Both players stand still, wait for the AR worlds to merge, then try again."
+        }
+
+        Diag.log(String(
+            format: "calibrate %@->%@ ok=%@ error=%.2f pose=%.2f person=%.2f tol=%.2f inside=%@ flipped=%@ box=%.2fx%.2f",
+            name(game, game.myID), entry.name, ok ? "true" : "false",
+            error, poseDistance, apparent, tolerance,
+            inside ? "true" : "false", flippedInside ? "true" : "false",
+            Float(box.width), Float(box.height)
+        ))
 
         game.reportCalibration(to: entry.id, ok: ok, errorMetres: error)
     }
