@@ -61,7 +61,9 @@ struct GameView: View {
                     .allowsHitTesting(false)
 
                 lockLabel
-                    .offset(y: -geo.size.height * 0.22)
+                    .offset(y: game.hitMode == .colour
+                            ? geo.size.height * 0.075
+                            : -geo.size.height * 0.22)
                     .allowsHitTesting(false)
 
                 VStack(spacing: 8) {
@@ -231,7 +233,7 @@ struct GameView: View {
     // full re-ID read.
     @ViewBuilder
     private var scopeGlass: some View {
-        if game.useReID, game.useLockOn, game.aiming, game.showScope,
+        if game.hitMode == .reID, game.useReID, game.useLockOn, game.aiming, game.showScope,
            let scope = ar.scopeImage {
             ZStack {
                 Image(uiImage: scope)
@@ -251,19 +253,40 @@ struct GameView: View {
 
     @ViewBuilder
     private var lockLabel: some View {
-        if game.useReID, game.useLockOn, !ar.lockText.isEmpty {
+        if showsLock, !ar.lockText.isEmpty {
             Text(ar.lockText)
                 .font(.system(size: 12, weight: .heavy, design: .monospaced))
                 .tracking(0.8)
-                .foregroundColor(ar.lockIsEnemy ? Theme.danger : Theme.accent)
+                .foregroundColor(lockTone)
                 .padding(.horizontal, 13)
                 .padding(.vertical, 7)
                 .background(Color.black.opacity(0.62))
                 .clipShape(Capsule())
                 .overlay(
-                    Capsule().stroke((ar.lockIsEnemy ? Theme.danger : Theme.accent).opacity(0.35), lineWidth: 1)
+                    Capsule().stroke(lockTone.opacity(0.35), lineWidth: 1)
                 )
         }
+    }
+
+    // Colour mode runs its own 8 Hz detection loop and always shows the read;
+    // re-ID shows the lock only with the lock-on switch armed.
+    private var showsLock: Bool {
+        if game.hitMode == .colour { return true }
+        return game.useReID && game.useLockOn
+    }
+
+    // The colour HUD says the same words with four different meanings, so the
+    // colour carries the meaning: enemy red, team green, unsure amber, no
+    // person grey. Re-ID keeps its two-state enemy/team mapping.
+    private var lockTone: Color {
+        if game.hitMode != .colour {
+            return ar.lockIsEnemy ? Theme.danger : Theme.accent
+        }
+        if ar.lockText.hasPrefix("LOCK") {
+            return ar.lockIsEnemy ? Theme.danger : Theme.accent
+        }
+        if ar.lockText.hasPrefix("UNSURE") { return Theme.warn }
+        return Theme.dim
     }
 
     private func diagnosticPill(_ text: String, color: Color) -> some View {

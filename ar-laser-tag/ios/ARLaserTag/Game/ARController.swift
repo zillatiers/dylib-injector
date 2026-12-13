@@ -6,6 +6,35 @@ import Combine
 import CoreImage
 import simd
 
+// One COLOUR TEST pass, packaged for the bench screen. Built on the main
+// thread after ColourDetector has finished; the mask images never cross
+// threads.
+struct ColourProbe {
+    struct Row: Identifiable {
+        let id: String
+        let name: String
+        let maskPixels: Int
+        let components: Int
+        let aimInside: Bool
+        let deltaE: Float
+        let componentWidth: Int
+        let candidate: Bool
+        let mask: UIImage?
+    }
+
+    let at: Date
+    let playerID: String?
+    let playerName: String
+    let reason: String
+    let roi: CGFloat
+    let componentWidth: Int
+    let deltaE: Float
+    let distance: Float
+    let ms: Double
+    let humanCheck: String
+    let rows: [Row]
+}
+
 // Owns the AR session, the weapon rig, world-shared hit testing and the
 // per-frame pose broadcast. No avatars: opponents are the real people in the
 // room; the app only knows where their iPad is in the shared AR world.
@@ -66,6 +95,31 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
     // it instead of guessing.
     private var baseVideoFormat: ARConfiguration.VideoFormat?
 
+    // Phase F colour loop. Same HUD fields as the re-ID lock (lockText,
+    // lockIsEnemy) so the view does not care which mechanism produced them.
+    // The shot borrows the newest sample only while it is under 0.3 s old.
+    struct ColourLockSample {
+        let playerID: String?
+        let roi: CGFloat
+        let componentWidth: Int
+        let deltaE: Float
+        let aimInside: Bool
+        let at: Date
+        let componentBox: CGRect
+        let distance: Float
+        let confidence: Float
+    }
+    @Published var colourProbe: ColourProbe?
+    @Published var colourProbeBusy = false
+    // Why the bench has no numbers yet, in words. Empty once a pass lands.
+    @Published var colourProbeNote = ""
+    private var colourSamples: [ColourLockSample] = []
+    private var lastColourLock: ColourLockSample?
+    private var lastColourDetectID: String?
+    private var colourLoopTimer: Timer?
+    private var colourBusy = false
+    private let colourQueue = DispatchQueue(label: "arlasertag.colour", qos: .userInitiated)
+
     // The body scan taps every frame while it is open; nil the rest of the time.
     var onFrame: ((ARFrame) -> Void)?
 
@@ -108,18 +162,35 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
                 self?.syncLockLoop()
             }
             .store(in: &cancellables)
+        game.$hitMode
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.syncLockLoop()
+            }
+            .store(in: &cancellables)
         audio.start()
         applyHighResolutionSetting()
     }
 
-    // The loop runs only during a live match with both switches on. Phase and
-    // toggle changes both land here, so turning lock-on off mid-round clears
-    // the HUD instead of leaving a stale name behind.
+    // The loop runs only during a live match and only for the mode in play.
+    // Phase, hit mode and the re-ID toggles all land here, so switching mode
+    // mid-round clears the HUD instead of leaving a stale name behind.
     private func syncLockLoop() {
         guard let game else { return }
-        if game.phase == .playing, game.useReID, game.useLockOn {
+        let colour = game.phase == .playing && game.hitMode == .colour
+        let reid = game.phase == .playing
+            && game.hitMode == .reID
+            && game.useReID
+            && game.useLockOn
+
+        if colour {
+            if lockTimer != nil { stopLockLoop() }
+            startColourLoop()
+        } else if reid {
+            if colourLoopTimer != nil { stopColourLoop() }
             startLockLoop()
         } else {
+            stopColourLoop()
             stopLockLoop()
         }
     }
@@ -470,7 +541,14 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
         recoil()
         muzzleFlash()
 
-        if game.useReID {
+        // The mode picks the mechanism. Colour is the default; re-ID keeps its
+        // own path behind its own switches; pose is the original geometric
+        // test and the fallback that needs no setup at all.
+        if game.hitMode == .colour {
+            fireColourShot()
+            return
+        }
+        if game.hitMode == .reID, game.useReID {
             fireReIDShot()
             return
         }
@@ -994,6 +1072,525 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
                 Diag.log("highres fail \(error.localizedDescription)")
             }
             completion(frame)
+        }
+    }
+
+    // MARK: - colour shot, lock and bench (Phase F)
+
+    private struct ColourSettings {
+        let chroma: Float
+        let neutral: Float
+        let torsoWidth: Float
+        let requirePerson: Bool
+        let negatives: [ColourCluster]
+    }
+
+    // The crosshair is the view centre, so the mapping is one aspect-fill
+    // inversion plus the orientation rotation. The result is in upright-image
+    // pixels, the same space ColourDetector searches. Logged once per shot.
+    private func colourAim(_ frame: ARFrame) -> (
+        point: CGPoint,
+        size: CGSize,
+        orientation: CGImagePropertyOrientation,
+        fx: Float,
+        fy: Float
+    ) {
+        let orientation = PersonReID.visionOrientation(for: interfaceOrientation())
+        let bw = CGFloat(CVPixelBufferGetWidth(frame.capturedImage))
+        let bh = CGFloat(CVPixelBufferGetHeight(frame.capturedImage))
+        let view = sceneView?.bounds.size ?? CGSize(width: bh, height: bw)
+        let viewPoint = CGPoint(x: view.width * 0.5, y: view.height * 0.5)
+        let bufferPoint = PersonReID.aimPixel(
+            viewSize: view,
+            imageSize: CGSize(width: bw, height: bh),
+            viewPoint: viewPoint
+        )
+
+        let point: CGPoint
+        switch orientation {
+        case .down:
+            point = CGPoint(x: bw - 1 - bufferPoint.x, y: bh - 1 - bufferPoint.y)
+        case .right:
+            point = CGPoint(x: bh - 1 - bufferPoint.y, y: bufferPoint.x)
+        case .left:
+            point = CGPoint(x: bufferPoint.y, y: bw - 1 - bufferPoint.x)
+        default:
+            point = bufferPoint
+        }
+
+        let size: CGSize
+        switch orientation {
+        case .left, .right, .leftMirrored, .rightMirrored:
+            size = CGSize(width: bh, height: bw)
+        default:
+            size = CGSize(width: bw, height: bh)
+        }
+
+        let intrinsics = frame.camera.intrinsics
+        return (point, size, orientation, intrinsics[0][0], intrinsics[1][1])
+    }
+
+    private func logColourAim(_ aim: (point: CGPoint, size: CGSize, orientation: CGImagePropertyOrientation, fx: Float, fy: Float)) {
+        Diag.log(String(
+            format: "colour aim px=%.0f,%.0f image=%.0fx%.0f",
+            aim.point.x, aim.point.y, aim.size.width, aim.size.height
+        ))
+    }
+
+    // Opponents with a local profile. Teammates stay in the list so a shot on a
+    // friend resolves to SAME TEAM instead of falling through to an enemy.
+    private func colourEntries() -> [ColourDetector.Entry] {
+        guard let game else { return [] }
+        let profiles = ColourProfileStore.shared.snapshot()
+        return game.roster.compactMap { entry in
+            guard entry.id != game.myID, let profile = profiles[entry.id] else { return nil }
+            let clusters = profile.clusters
+            guard !clusters.isEmpty else { return nil }
+            return ColourDetector.Entry(
+                id: entry.id,
+                name: entry.name,
+                clusters: clusters,
+                height: game.bodyProfile(for: entry.id).height
+            )
+        }
+    }
+
+    private func colourSettings() -> ColourSettings {
+        ColourSettings(
+            chroma: Float(game?.colourChromaTolerance ?? 16),
+            neutral: Float(game?.colourNeutralTolerance ?? 10),
+            torsoWidth: Float(game?.torsoRealWidth ?? 0.40),
+            requirePerson: game?.requirePerson ?? true,
+            negatives: ColourProfileStore.shared.negatives()
+        )
+    }
+
+    private func fireColourShot() {
+        if let lock = usableColourLock() {
+            deliverColourLock(lock)
+            return
+        }
+        fireImmediateColour()
+    }
+
+    // A lock is usable only while it is younger than 0.3 s and the aim was
+    // inside the component on that pass. The old re-ID freshness, plausibility
+    // and occlusion gates do not exist on this path: a wall already blocks the
+    // camera's view of the shirt.
+    private func usableColourLock() -> ColourLockSample? {
+        guard let game,
+              let sample = lastColourLock,
+              sample.aimInside,
+              let id = sample.playerID,
+              Date().timeIntervalSince(sample.at) < 0.3,
+              game.roster.contains(where: { $0.id == id }) else { return nil }
+        return sample
+    }
+
+    private func deliverColourLock(_ lock: ColourLockSample) {
+        guard let game, let id = lock.playerID,
+              let entry = game.roster.first(where: { $0.id == id }) else {
+            report("UNSURE · NO TAG")
+            return
+        }
+        let est = String(format: "%.1f", lock.distance)
+        if entry.team == game.myTeam {
+            report("SAME TEAM · \(entry.name.uppercased())")
+            Diag.log("shot colour result=team target=\(entry.name) est=\(est)")
+            return
+        }
+
+        report(String(format: "HIT %@ · ~%.1f m", entry.name.uppercased(), lock.distance))
+        if let frame = sceneView?.session.currentFrame {
+            let m = frame.camera.transform
+            tracer(to: position(m) + forward(m) * max(1, min(lock.distance, 40)))
+        }
+        let votes = Float(colourSamples.filter { $0.playerID == id && $0.aimInside }.count) / 6
+        let confidence = max(0.5, min(1, votes))
+        game.localHit(
+            targetID: id,
+            distance: Double(lock.distance),
+            confidence: confidence,
+            estimatedDistance: Double(lock.distance)
+        )
+        Diag.log(String(
+            format: "shot colour result=hit target=%@ est=%@ conf=%.2f",
+            entry.name, est, confidence
+        ))
+    }
+
+    private func fireImmediateColour() {
+        guard let frame = sceneView?.session.currentFrame else {
+            report("NO AR FRAME")
+            return
+        }
+        let aim = colourAim(frame)
+        logColourAim(aim)
+        let entries = colourEntries()
+        guard !entries.isEmpty else {
+            report("NO PERSON · NO TAG")
+            Diag.log("colour reject reason=none profiles=0")
+            return
+        }
+
+        let buffer = frame.capturedImage
+        let depth: Float? = frame.sceneDepth.map { centerDepth($0.depthMap) }
+        let transform = frame.camera.transform
+        let origin = position(transform)
+        let direction = forward(transform)
+        let settings = colourSettings()
+
+        colourQueue.async { [weak self] in
+            guard let self else { return }
+            guard let upright = PersonReID.uprightImage(buffer, orientation: aim.orientation) else {
+                DispatchQueue.main.async { self.report("NO AR FRAME") }
+                return
+            }
+            let detection = ColourDetector.detect(
+                upright: upright,
+                aim: aim.point,
+                entries: entries,
+                negatives: settings.negatives,
+                chromaTolerance: settings.chroma,
+                neutralTolerance: settings.neutral,
+                requirePerson: settings.requirePerson,
+                fx: aim.fx,
+                fy: aim.fy,
+                torsoRealWidth: settings.torsoWidth,
+                previews: false
+            )
+            DispatchQueue.main.async {
+                self.finishColour(detection, depth: depth, origin: origin, direction: direction)
+            }
+        }
+    }
+
+    private func finishColour(
+        _ detection: ColourDetector.Detection,
+        depth: Float?,
+        origin: SIMD3<Float>,
+        direction: SIMD3<Float>
+    ) {
+        guard let game, game.phase == .playing, game.alive else { return }
+        guard let id = detection.playerID,
+              let entry = game.roster.first(where: { $0.id == id }) else {
+            report(colourHUD(detection))
+            Diag.log("shot colour result=\(detection.reason) target=- est=0")
+            tracer(to: origin + direction * 40)
+            return
+        }
+
+        let distance = colourDistance(detection, depth: depth)
+        if entry.team == game.myTeam {
+            report("SAME TEAM · \(entry.name.uppercased())")
+            Diag.log(String(
+                format: "shot colour result=team target=%@ est=%.1f",
+                entry.name, distance
+            ))
+            return
+        }
+
+        report(String(format: "HIT %@ · ~%.1f m", entry.name.uppercased(), distance))
+        tracer(to: origin + direction * max(1, min(distance, 40)))
+        game.localHit(
+            targetID: id,
+            distance: Double(distance),
+            confidence: 0.75,
+            estimatedDistance: Double(distance)
+        )
+        Diag.log(String(
+            format: "shot colour result=hit target=%@ est=%.1f conf=0.75",
+            entry.name, distance
+        ))
+    }
+
+    private func colourHUD(_ detection: ColourDetector.Detection) -> String {
+        switch detection.reason {
+        case "unsure": return "UNSURE · NO TAG"
+        case "miss": return "MISS"
+        case "clash":
+            if let row = detection.rows.first(where: { $0.candidate }) {
+                return "COLOUR CLASH · \(row.name.uppercased())"
+            }
+            return "COLOUR CLASH · NO TAG"
+        default: return "NO PERSON · NO TAG"
+        }
+    }
+
+    private func colourDistance(_ detection: ColourDetector.Detection, depth: Float?) -> Float {
+        if let depth, depth > 0.3, depth < 5 {
+            return max(1, min(100, depth))
+        }
+        return max(1, min(100, detection.distance))
+    }
+
+    // MARK: - colour lock loop
+
+    private func startColourLoop() {
+        guard colourLoopTimer == nil else { return }
+        if lockText.isEmpty { lockText = "NO PERSON" }
+        let timer = Timer(timeInterval: 0.125, repeats: true) { [weak self] _ in
+            self?.colourLockPass()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        colourLoopTimer = timer
+    }
+
+    private func stopColourLoop() {
+        colourLoopTimer?.invalidate()
+        colourLoopTimer = nil
+        colourBusy = false
+        colourSamples.removeAll()
+        lastColourLock = nil
+        lastColourDetectID = nil
+        if !lockText.isEmpty { lockText = "" }
+        lockIsEnemy = false
+    }
+
+    private func colourLockPass() {
+        guard let game, game.phase == .playing, game.hitMode == .colour,
+              !colourBusy,
+              let frame = sceneView?.session.currentFrame else { return }
+
+        let entries = colourEntries()
+        guard !entries.isEmpty else {
+            if lockText != "NO PERSON" {
+                lockText = "NO PERSON"
+                Diag.log("colour reject reason=none profiles=0")
+            }
+            return
+        }
+
+        let aim = colourAim(frame)
+        let settings = colourSettings()
+        let buffer = frame.capturedImage
+        let depth: Float? = frame.sceneDepth.map { centerDepth($0.depthMap) }
+
+        colourBusy = true
+        colourQueue.async { [weak self] in
+            guard let self else { return }
+            guard let upright = PersonReID.uprightImage(buffer, orientation: aim.orientation) else {
+                DispatchQueue.main.async { self.colourBusy = false }
+                return
+            }
+            let detection = ColourDetector.detect(
+                upright: upright,
+                aim: aim.point,
+                entries: entries,
+                negatives: settings.negatives,
+                chromaTolerance: settings.chroma,
+                neutralTolerance: settings.neutral,
+                requirePerson: settings.requirePerson,
+                fx: aim.fx,
+                fy: aim.fy,
+                torsoRealWidth: settings.torsoWidth,
+                previews: false
+            )
+            DispatchQueue.main.async {
+                self.colourBusy = false
+                self.applyColourLock(detection, depth: depth)
+            }
+        }
+    }
+
+    private func applyColourLock(_ detection: ColourDetector.Detection, depth: Float?) {
+        guard let game, game.phase == .playing, game.hitMode == .colour else { return }
+
+        let distance = colourDistance(detection, depth: depth)
+        let sample = ColourLockSample(
+            playerID: detection.playerID,
+            roi: detection.roi,
+            componentWidth: detection.componentWidth,
+            deltaE: detection.deltaE,
+            aimInside: detection.aimInside,
+            at: Date(),
+            componentBox: detection.componentBox,
+            distance: distance,
+            confidence: 0.75
+        )
+        colourSamples.append(sample)
+        if colourSamples.count > 6 {
+            colourSamples.removeFirst(colourSamples.count - 6)
+        }
+
+        if let id = detection.playerID, id != lastColourDetectID {
+            lastColourDetectID = id
+            Diag.log(String(
+                format: "colour detect player=%@ roi=%.2f px=%d dE=%.1f",
+                detection.playerName, detection.roi, detection.componentWidth, detection.deltaE
+            ))
+        }
+
+        let inside = colourSamples.filter { $0.aimInside && $0.playerID != nil }
+        let counts = Dictionary(grouping: inside.compactMap { $0.playerID }, by: { $0 })
+            .mapValues { $0.count }
+
+        if let top = counts.max(by: { $0.value < $1.value }),
+           top.value >= 4,
+           let newest = inside.last,
+           newest.playerID == top.key,
+           let entry = game.roster.first(where: { $0.id == top.key }) {
+            let teamText = entry.team == game.myTeam
+                ? "TEAM"
+                : String(format: "ENEMY ~%.0f m", newest.distance)
+            let text = "LOCK \(entry.name.uppercased()) · \(teamText)"
+            if text != lockText {
+                lockText = text
+                Diag.log("colour lock \(entry.name) votes=\(top.value)/6")
+            }
+            lockIsEnemy = entry.team != game.myTeam
+            lastColourLock = newest
+            return
+        }
+
+        lastColourLock = nil
+        lockIsEnemy = false
+        let text: String
+        if detection.reason == "no person" || detection.reason == "clash" {
+            text = "NO PERSON"
+        } else {
+            text = "UNSURE"
+        }
+        if text != lockText {
+            lockText = text
+            Diag.log("colour reject reason=\(detection.reason)")
+        }
+    }
+
+    // MARK: - colour sampling and bench
+
+    // Called by COLOUR SETUP from the lobby. One instance under the crosshair,
+    // torso band, Lab clusters; the view stores the result for that player.
+    func captureColourSample(
+        targetID: String,
+        side: ColourSide,
+        completion: @escaping (Result<[ColourCluster], String>) -> Void
+    ) {
+        guard let frame = sceneView?.session.currentFrame else {
+            completion(.failure("NO AR FRAME"))
+            return
+        }
+        let aim = colourAim(frame)
+        let buffer = frame.capturedImage
+        let orientation = aim.orientation
+        let point = aim.point
+
+        colourQueue.async { [weak self] in
+            guard let self else { return }
+            guard let upright = PersonReID.uprightImage(buffer, orientation: orientation) else {
+                DispatchQueue.main.async { completion(.failure("NO AR FRAME")) }
+                return
+            }
+            switch ColourDetector.sampleTorso(image: upright, aim: point) {
+            case .sample(let clusters, _):
+                DispatchQueue.main.async { completion(.success(clusters)) }
+            case .failure(let why):
+                DispatchQueue.main.async { completion(.failure(why)) }
+            }
+        }
+    }
+
+    func captureBackgroundSample(completion: @escaping (Result<ColourCluster, String>) -> Void) {
+        guard let frame = sceneView?.session.currentFrame else {
+            completion(.failure("NO AR FRAME"))
+            return
+        }
+        let aim = colourAim(frame)
+        let buffer = frame.capturedImage
+        let orientation = aim.orientation
+        let point = aim.point
+
+        colourQueue.async {
+            guard let upright = PersonReID.uprightImage(buffer, orientation: orientation) else {
+                DispatchQueue.main.async { completion(.failure("NO AR FRAME")) }
+                return
+            }
+            if let cluster = ColourDetector.sampleBackground(image: upright, aim: point) {
+                DispatchQueue.main.async { completion(.success(cluster)) }
+            } else {
+                DispatchQueue.main.async {
+                    completion(.failure("NOTHING TO SAMPLE — AIM AT THE WALL"))
+                }
+            }
+        }
+    }
+
+    // One COLOUR TEST pass with mask previews. Publishes on the main thread so
+    // the bench can draw while the next pass is already rendering.
+    func colourProbeOnce() {
+        guard !colourProbeBusy,
+              let frame = sceneView?.session.currentFrame else { return }
+        let entries = colourEntries()
+        guard !entries.isEmpty else {
+            colourProbe = nil
+            colourProbeNote = "No colour profiles yet — run COLOUR SETUP first."
+            return
+        }
+
+        let aim = colourAim(frame)
+        logColourAim(aim)
+        let settings = colourSettings()
+        let buffer = frame.capturedImage
+        let depth: Float? = frame.sceneDepth.map { centerDepth($0.depthMap) }
+        let orientation = aim.orientation
+        let point = aim.point
+        let fx = aim.fx
+        let fy = aim.fy
+
+        colourProbeBusy = true
+        colourQueue.async { [weak self] in
+            guard let self else { return }
+            guard let upright = PersonReID.uprightImage(buffer, orientation: orientation) else {
+                DispatchQueue.main.async {
+                    self.colourProbeBusy = false
+                    self.colourProbeNote = "NO AR FRAME"
+                }
+                return
+            }
+            let detection = ColourDetector.detect(
+                upright: upright,
+                aim: point,
+                entries: entries,
+                negatives: settings.negatives,
+                chromaTolerance: settings.chroma,
+                neutralTolerance: settings.neutral,
+                requirePerson: settings.requirePerson,
+                fx: fx,
+                fy: fy,
+                torsoRealWidth: settings.torsoWidth,
+                previews: true
+            )
+            let distance = self.colourDistance(detection, depth: depth)
+            let rows = detection.rows.map { row in
+                ColourProbe.Row(
+                    id: row.id,
+                    name: row.name,
+                    maskPixels: row.maskPixels,
+                    components: row.components,
+                    aimInside: row.aimInside,
+                    deltaE: row.deltaE,
+                    componentWidth: row.componentWidth,
+                    candidate: row.candidate,
+                    mask: detection.masks[row.id].map { UIImage(cgImage: $0) }
+                )
+            }
+            DispatchQueue.main.async {
+                self.colourProbeBusy = false
+                self.colourProbeNote = ""
+                self.colourProbe = ColourProbe(
+                    at: Date(),
+                    playerID: detection.playerID,
+                    playerName: detection.playerName,
+                    reason: detection.reason,
+                    roi: detection.roi,
+                    componentWidth: detection.componentWidth,
+                    deltaE: detection.deltaE,
+                    distance: distance,
+                    ms: detection.ms,
+                    humanCheck: detection.humanCheck,
+                    rows: rows
+                )
+            }
         }
     }
 

@@ -44,6 +44,14 @@ struct RootView: View {
                     // networking, reads the local photo gallery.
                     ReIDTestOverlay(ar: ar)
                         .transition(.opacity)
+                } else if game.colourSetupOpen {
+                    // Colour sampling: live camera, one tap per player per side.
+                    ColourSetupOverlay(ar: ar)
+                        .transition(.opacity)
+                } else if game.colourTestOpen {
+                    // Colour bench: the exact detector the shot path runs.
+                    ColourTestOverlay(ar: ar)
+                        .transition(.opacity)
                 } else {
                     LobbyView(ar: ar)
                 }
@@ -54,6 +62,8 @@ struct RootView: View {
         .animation(.easeInOut(duration: 0.18), value: game.scanTarget)
         .animation(.easeInOut(duration: 0.18), value: game.calibrateOpen)
         .animation(.easeInOut(duration: 0.18), value: game.reidTestOpen)
+        .animation(.easeInOut(duration: 0.18), value: game.colourSetupOpen)
+        .animation(.easeInOut(duration: 0.18), value: game.colourTestOpen)
         .statusBarHidden(true)
         .onAppear {
             ar.attach(to: game)

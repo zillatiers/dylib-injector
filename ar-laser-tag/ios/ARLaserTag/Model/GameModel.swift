@@ -10,6 +10,36 @@ enum GamePhase: Equatable {
     case ended
 }
 
+// Which hit mechanism the match runs. Colour is the new default: each iPad
+// samples the shirts it can see and the shot looks for that colour under the
+// crosshair. Re-ID and the old pose test stay behind this switch.
+enum HitMode: String, CaseIterable, Identifiable {
+    case colour
+    case reID
+    case legacy
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .colour: return "COLOUR"
+        case .reID: return "RE-ID"
+        case .legacy: return "POSE"
+        }
+    }
+
+    var blurb: String {
+        switch self {
+        case .colour:
+            return "Shots look for the opponent's shirt colour under the crosshair. Each iPad keeps its own samples."
+        case .reID:
+            return "Camera re-ID matches the person against the enrolled photos and feature prints."
+        case .legacy:
+            return "Pose test: the shot is a ray against each player's shared AR position and body volume."
+        }
+    }
+}
+
 struct FeedItem: Identifiable {
     let id = UUID()
     let text: String
@@ -98,6 +128,44 @@ final class GameModel: ObservableObject {
         didSet { UserDefaults.standard.set(highResCapture, forKey: GameModel.highResKey) }
     }
 
+    // Phase F: colour hits. The mode is the front door; the re-ID switches
+    // above keep governing only the re-ID sub-path. Default colour.
+    static let hitModeKey = "hitMode.v1"
+    @Published var hitMode: HitMode = {
+        let raw = UserDefaults.standard.string(forKey: GameModel.hitModeKey) ?? ""
+        return HitMode(rawValue: raw) ?? .colour
+    }() {
+        didSet { UserDefaults.standard.set(hitMode.rawValue, forKey: GameModel.hitModeKey) }
+    }
+
+    static let colourChromaKey = "colour.chromaTol.v1"
+    @Published var colourChromaTolerance: Double =
+        UserDefaults.standard.object(forKey: GameModel.colourChromaKey) as? Double ?? 16 {
+        didSet { UserDefaults.standard.set(colourChromaTolerance, forKey: GameModel.colourChromaKey) }
+    }
+
+    static let colourNeutralKey = "colour.neutralTol.v1"
+    @Published var colourNeutralTolerance: Double =
+        UserDefaults.standard.object(forKey: GameModel.colourNeutralKey) as? Double ?? 10 {
+        didSet { UserDefaults.standard.set(colourNeutralTolerance, forKey: GameModel.colourNeutralKey) }
+    }
+
+    static let torsoWidthKey = "colour.torsoWidth.v1"
+    @Published var torsoRealWidth: Double =
+        UserDefaults.standard.object(forKey: GameModel.torsoWidthKey) as? Double ?? 0.40 {
+        didSet { UserDefaults.standard.set(torsoRealWidth, forKey: GameModel.torsoWidthKey) }
+    }
+
+    static let personCheckKey = "colour.personCheck.v1"
+    @Published var requirePerson: Bool =
+        UserDefaults.standard.object(forKey: GameModel.personCheckKey) as? Bool ?? true {
+        didSet { UserDefaults.standard.set(requirePerson, forKey: GameModel.personCheckKey) }
+    }
+
+    // Bumped whenever a local colour sample lands, so the roster swatches
+    // redraw without polling UserDefaults.
+    @Published var colourRevision = 0
+
     // transient hud signals
     @Published var damageFlash = false
     @Published var hitMarkerCounter = 0
@@ -127,6 +195,10 @@ final class GameModel: ObservableObject {
     // Re-ID bench routing: live camera and the matcher test screen. Local
     // only — it reads the photos this device already has.
     @Published var reidTestOpen = false
+    // Colour setup and bench routing. Both replace the lobby with the live
+    // camera behind them; neither touches the network.
+    @Published var colourSetupOpen = false
+    @Published var colourTestOpen = false
     @Published var calibrations: [String: CalibrationReport] = [:]
     @Published var calibrationOverride = false
 
@@ -221,6 +293,8 @@ final class GameModel: ObservableObject {
         phase = .lobby
         scanTarget = nil
         reidTestOpen = false
+        colourSetupOpen = false
+        colourTestOpen = false
         roster = []
         poses = [:]
         posesAt = [:]
@@ -275,6 +349,8 @@ final class GameModel: ObservableObject {
         scanTarget = nil
         calibrateOpen = false
         reidTestOpen = false
+        colourSetupOpen = false
+        colourTestOpen = false
         publishBody()
         refreshReIDGallery()
         startMatchInternal()
@@ -340,6 +416,8 @@ final class GameModel: ObservableObject {
         connectivity.send(NetMessage(t: "lobby"))
         phase = .lobby
         scanTarget = nil
+        colourSetupOpen = false
+        colourTestOpen = false
         poses = [:]
         resetSelf()
     }
@@ -482,6 +560,8 @@ final class GameModel: ObservableObject {
                 scanTarget = nil
                 calibrateOpen = false
                 reidTestOpen = false
+                colourSetupOpen = false
+                colourTestOpen = false
                 refreshReIDGallery()
                 poses = [:]
                 resetSelf()
@@ -558,6 +638,8 @@ final class GameModel: ObservableObject {
                 phase = .lobby
                 scanTarget = nil
                 reidTestOpen = false
+                colourSetupOpen = false
+                colourTestOpen = false
                 poses = [:]
                 resetSelf()
             }
@@ -811,6 +893,48 @@ final class GameModel: ObservableObject {
 
     func endReIDTest() {
         reidTestOpen = false
+    }
+
+    // MARK: - colour setup and bench
+
+    func beginColourSetup() {
+        Diag.log("colour setup open roster=\(roster.count)")
+        closeOverlays()
+        colourSetupOpen = true
+    }
+
+    func endColourSetup() {
+        colourSetupOpen = false
+        Diag.log("colour setup close")
+    }
+
+    func beginColourTest() {
+        Diag.log("colour test open roster=\(roster.count)")
+        closeOverlays()
+        colourTestOpen = true
+    }
+
+    func endColourTest() {
+        colourTestOpen = false
+        Diag.log("colour test close")
+    }
+
+    func bumpColourRevision() {
+        colourRevision += 1
+    }
+
+    func colourProfile(for id: String) -> ColourProfile? {
+        ColourProfileStore.shared.profile(for: id)
+    }
+
+    // Every overlay screen is a mode of the lobby. Opening one closes the
+    // others so two camera benches can never run on top of each other.
+    private func closeOverlays() {
+        scanTarget = nil
+        calibrateOpen = false
+        reidTestOpen = false
+        colourSetupOpen = false
+        colourTestOpen = false
     }
 
     // Warm the matcher for every player in the match, including self, before

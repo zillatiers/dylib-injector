@@ -66,6 +66,8 @@ struct LobbyView: View {
 
             teamPicker
 
+            hitModeSection
+
             if game.isHost {
                 Label("Hosting on this iPad", systemImage: "antenna.radiowaves.left.and.right")
                     .font(.system(size: 14, weight: .semibold))
@@ -209,6 +211,50 @@ struct LobbyView: View {
         .buttonStyle(.plain)
     }
 
+    // Which mechanism decides a hit. Colour is the default; the re-ID and pose
+    // paths stay selectable so an old build can be compared in the same room.
+    private var hitModeSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("HIT MODE")
+                .font(.system(size: 10, weight: .bold))
+                .tracking(1.6)
+                .foregroundColor(Theme.dim)
+
+            HStack(spacing: 6) {
+                ForEach(HitMode.allCases) { mode in
+                    hitModeButton(mode)
+                }
+            }
+
+            Text(game.hitMode.blurb)
+                .font(.system(size: 10))
+                .foregroundColor(Theme.dim)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func hitModeButton(_ mode: HitMode) -> some View {
+        let selected = game.hitMode == mode
+        return Button {
+            game.hitMode = mode
+            Diag.log("hit mode \(mode.rawValue)")
+        } label: {
+            Text(mode.label)
+                .font(.system(size: 11, weight: .heavy))
+                .tracking(0.8)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 9)
+                .background(selected ? Theme.accent.opacity(0.22) : Color.white.opacity(0.05))
+                .foregroundColor(selected ? Theme.accent : Theme.dim)
+                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .stroke(selected ? Theme.accent.opacity(0.8) : Theme.stroke, lineWidth: 1)
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
     private var nearbyList: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("NEARBY GAMES")
@@ -311,13 +357,22 @@ struct LobbyView: View {
                 .foregroundColor(Theme.dim)
                 .fixedSize(horizontal: false, vertical: true)
 
-            ForEach(game.roster) { entry in
-                rosterRow(entry)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(game.roster) { entry in
+                        rosterRow(entry)
+                    }
+
+                    colourCheck
+
+                    worldCheck
+
+                    if game.hitMode == .reID {
+                        reidCheck
+                    }
+                }
             }
-
-            worldCheck
-
-            reidCheck
+            .frame(maxHeight: .infinity)
 
             Spacer(minLength: 0)
 
@@ -368,10 +423,12 @@ struct LobbyView: View {
         // Touch the revision so a photo arriving from a setup (local or peer)
         // refreshes the thumbnail without a manual reload.
         _ = game.photoRevision
+        _ = game.colourRevision
         let scanned = game.hasBody(for: entry.id)
         let face = BodyPhotoStore.load(.face, for: entry.id) ?? BodyPhotoStore.load(.front, for: entry.id)
         let photos = BodyPhotoStore.count(for: entry.id)
         let body = game.bodyProfile(for: entry.id)
+        let colourProfile = ColourProfileStore.shared.profile(for: entry.id)
 
         return HStack(spacing: 10) {
             avatar(entry: entry, face: face)
@@ -419,6 +476,26 @@ struct LobbyView: View {
                             .foregroundColor(Theme.dim)
                     }
                 }
+
+                // Colour samples live on this iPad only. The swatches are the
+                // main clusters; the count is how many times that shirt was
+                // sampled (front plus back).
+                if let colourProfile, !colourProfile.clusters.isEmpty {
+                    HStack(spacing: 4) {
+                        ForEach(Array(colourProfile.clusters.prefix(3).enumerated()), id: \.offset) { item in
+                            RoundedRectangle(cornerRadius: 2, style: .continuous)
+                                .fill(Color(hex: item.element.hex) ?? Color.white.opacity(0.2))
+                                .frame(width: 10, height: 10)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                                        .stroke(Theme.stroke, lineWidth: 0.5)
+                                )
+                        }
+                        Text("colour · \(colourProfile.samples) sample\(colourProfile.samples == 1 ? "" : "s")")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundColor(Theme.dim)
+                    }
+                }
             }
 
             Spacer(minLength: 4)
@@ -463,6 +540,92 @@ struct LobbyView: View {
         .padding(11)
         .background(Color.white.opacity(0.05))
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    // Colour bench: sample every opponent's shirt on this iPad, check the
+    // samples against each other and against the room, then go play.
+    private var colourCheck: some View {
+        // Sample counts and warnings live in the store, not in GameModel, so
+        // the revision is what makes this section redraw after a setup pass.
+        _ = game.colourRevision
+        let roster = game.roster.filter { $0.id != game.myID }
+        var names: [String: String] = [:]
+        for entry in game.roster { names[entry.id] = entry.name }
+        let sampled = roster.filter { ColourProfileStore.shared.profile(for: $0.id)?.isEmpty == false }
+        let missing = roster.filter { ColourProfileStore.shared.profile(for: $0.id)?.isEmpty != false }
+        let pairs = ColourProfileStore.shared.similarPairs(names: names)
+        let clashes = ColourProfileStore.shared.backgroundClashes(names: names)
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("COLOUR")
+                    .font(.system(size: 11, weight: .bold))
+                    .tracking(1.6)
+                    .foregroundColor(Theme.dim)
+                Spacer()
+                Button {
+                    game.beginColourSetup()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "paintpalette.fill")
+                            .font(.system(size: 11, weight: .bold))
+                        Text("COLOUR SETUP")
+                            .font(.system(size: 10, weight: .heavy))
+                            .tracking(0.6)
+                    }
+                    .foregroundColor(Color.black.opacity(0.85))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(Theme.accent)
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    game.beginColourTest()
+                } label: {
+                    Text("COLOUR TEST")
+                        .font(.system(size: 10, weight: .heavy))
+                        .tracking(0.6)
+                        .foregroundColor(Theme.dim)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(Color.white.opacity(0.05))
+                        .clipShape(Capsule())
+                        .overlay(Capsule().stroke(Theme.stroke, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+            }
+
+            Text(sampled.isEmpty
+                 ? "Sample each opponent's shirt on this iPad. Each device keeps its own samples; nothing is shared over the network."
+                 : "\(sampled.count) of \(roster.count) players sampled on this iPad.")
+                .font(.system(size: 10))
+                .foregroundColor(Theme.dim)
+                .fixedSize(horizontal: false, vertical: true)
+
+            ForEach(Array(pairs.enumerated()), id: \.offset) { item in
+                Text("COLOURS TOO SIMILAR · \(item.element.0.uppercased()), \(item.element.1.uppercased())")
+                    .font(.system(size: 10, weight: .heavy))
+                    .foregroundColor(Theme.warn)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            ForEach(clashes, id: \.self) { name in
+                Text("\(name.uppercased()) COLOUR CLASHES WITH BACKGROUND")
+                    .font(.system(size: 10, weight: .heavy))
+                    .foregroundColor(Theme.warn)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if game.hitMode == .colour, roster.count >= 2, !missing.isEmpty {
+                Text("No colour sample yet for \(missing.map { $0.name.uppercased() }.joined(separator: ", ")) — those players cannot be tagged.")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(Theme.warn)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.top, 2)
     }
 
     // Host-visible gate and everyone-visible matrix: which pairs have proved
