@@ -109,10 +109,15 @@ struct LobbyView: View {
                         .foregroundColor(Theme.dim)
                     Text(game.myBody.scanned
                          ? game.myBody.descriptor
-                         : "not scanned · 3 photos: front, back, face")
+                         : "no setup · height + one torso frame")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundColor(game.myBody.scanned ? Theme.accent : Theme.text.opacity(0.8))
                         .lineLimit(2)
+                    if game.myBody.scanned {
+                        Text(game.myBody.sizeNote)
+                            .font(.system(size: 10))
+                            .foregroundColor(Theme.dim)
+                    }
                     if let color = game.myBody.frontColor {
                         HStack(spacing: 6) {
                             RoundedRectangle(cornerRadius: 3, style: .continuous)
@@ -133,8 +138,8 @@ struct LobbyView: View {
                     game.beginSelfScan()
                 } label: {
                     HStack(spacing: 6) {
-                        Image(systemName: "viewfinder")
-                        Text(game.myBody.scanned ? "Rescan" : "Scan self")
+                        Image(systemName: "slider.horizontal.3")
+                        Text(game.myBody.scanned ? "Redo setup" : "Setup self")
                             .font(.system(size: 12, weight: .bold))
                     }
                     .foregroundColor(.black.opacity(0.85))
@@ -300,8 +305,8 @@ struct LobbyView: View {
             }
 
             Text(game.isHost
-                 ? "Tap SCAN on a player, then walk around them with the camera. Tap a team chip to move that player."
-                 : "Tap SCAN on a player, then walk around them with the camera.")
+                 ? "Tap SETUP on a player, set their height, then capture their torso colour. Tap a team chip to move that player."
+                 : "Tap SETUP on a player, set their height, then capture their torso colour.")
                 .font(.system(size: 11))
                 .foregroundColor(Theme.dim)
                 .fixedSize(horizontal: false, vertical: true)
@@ -344,12 +349,13 @@ struct LobbyView: View {
     }
 
     private func rosterRow(_ entry: RosterEntry) -> some View {
-        // Touch the revision so a photo arriving from a scan (local or peer)
+        // Touch the revision so a photo arriving from a setup (local or peer)
         // refreshes the thumbnail without a manual reload.
         _ = game.photoRevision
         let scanned = game.hasBody(for: entry.id)
-        let face = BodyPhotoStore.load(.face, for: entry.id)
+        let face = BodyPhotoStore.load(.face, for: entry.id) ?? BodyPhotoStore.load(.front, for: entry.id)
         let photos = BodyPhotoStore.count(for: entry.id)
+        let body = game.bodyProfile(for: entry.id)
 
         return HStack(spacing: 10) {
             avatar(entry: entry, face: face)
@@ -375,7 +381,16 @@ struct LobbyView: View {
                     Text("·")
                         .font(.system(size: 10))
                         .foregroundColor(Theme.dim)
-                    Text(scanned ? game.bodyProfile(for: entry.id).descriptor : "body not scanned")
+                    if scanned, let colour = body.frontColor {
+                        RoundedRectangle(cornerRadius: 2, style: .continuous)
+                            .fill(Color(hex: colour.hex) ?? Color.white.opacity(0.2))
+                            .frame(width: 9, height: 9)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                                    .stroke(Theme.stroke, lineWidth: 0.5)
+                            )
+                    }
+                    Text(scanned ? body.descriptor : "no setup")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundColor(scanned ? Theme.accent : Theme.dim)
                         .lineLimit(1)
@@ -412,9 +427,9 @@ struct LobbyView: View {
                 game.beginScan(entry)
             } label: {
                 HStack(spacing: 5) {
-                    Image(systemName: scanned ? "checkmark.seal.fill" : "viewfinder")
+                    Image(systemName: scanned ? "checkmark.seal.fill" : "slider.horizontal.3")
                         .font(.system(size: 11, weight: .bold))
-                    Text(scanned ? "RESCAN" : "SCAN")
+                    Text(scanned ? "REDO SETUP" : "SETUP")
                         .font(.system(size: 10, weight: .heavy))
                         .tracking(0.6)
                 }

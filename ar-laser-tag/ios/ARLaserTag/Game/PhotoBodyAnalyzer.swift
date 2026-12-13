@@ -96,6 +96,18 @@ enum PhotoBodyAnalyzer {
         return BodyAnalysis(profile: profile, face: faceImage, note: note)
     }
 
+    // MARK: quick setup
+
+    // One torso frame, no Vision. The setup screen frames the torso inside the
+    // outline before CAPTURE, so a fixed centre crop is the shirt. Same
+    // downscale and same 4-cluster k-means as the photograph scan — only the
+    // person mask is gone, because it was the part that could fail.
+    static func torsoColor(in image: UIImage) -> ClothingColor? {
+        guard let cg = image.cgImage else { return nil }
+        let work = downscale(cg, maxSide: 900) ?? cg
+        return dominantColor(work, rect: centredTorsoRect(in: work))
+    }
+
     // MARK: person mask
 
     private struct MaskData {

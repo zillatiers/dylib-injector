@@ -684,16 +684,16 @@ final class GameModel: ObservableObject {
         bodyProfile(for: id).scanned
     }
 
-    // MARK: - scan routing
+    // MARK: - setup routing
 
     func beginScan(_ entry: RosterEntry) {
         scanTarget = ScanTarget(id: entry.id, name: entry.name)
-        Diag.log("scan route target=\(entry.name) self=\(entry.id == myID)")
+        Diag.log("setup route target=\(entry.name) self=\(entry.id == myID)")
     }
 
     func beginSelfScan() {
         scanTarget = ScanTarget(id: myID, name: myName.isEmpty ? "you" : myName)
-        Diag.log("scan route self")
+        Diag.log("setup route self")
     }
 
     func endScan() {

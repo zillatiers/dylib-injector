@@ -3,6 +3,7 @@ import SceneKit
 import SwiftUI
 import UIKit
 import Combine
+import CoreImage
 import simd
 
 // Owns the AR session, the weapon rig, world-shared hit testing and the
@@ -134,6 +135,17 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
         var image: UIImage?
         DispatchQueue.main.sync { image = work() }
         return image
+    }
+
+    // Raw camera frame as an image, without the SceneKit render. Fallback for a
+    // snapshot that comes back black (the mini occasionally hands one over
+    // while the render tree is settling). Main thread only, like snapshot().
+    func cameraImage() -> UIImage? {
+        guard let pixel = sceneView?.session.currentFrame?.capturedImage else { return nil }
+        let ci = CIImage(cvPixelBuffer: pixel)
+        let context = CIContext(options: nil)
+        guard let cg = context.createCGImage(ci, from: ci.extent) else { return nil }
+        return UIImage(cgImage: cg)
     }
 
     // LiDAR centre depth, current frame. Used by the self scan to place the
