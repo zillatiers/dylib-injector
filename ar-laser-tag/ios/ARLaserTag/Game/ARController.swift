@@ -35,6 +35,12 @@ struct ColourProbe {
     let rows: [Row]
 }
 
+// A colour sample that could not be taken, with the sentence the setup screen
+// shows. Result needs an Error, so the message travels in one.
+struct ColourSampleError: Error {
+    let message: String
+}
+
 // Owns the AR session, the weapon rig, world-shared hit testing and the
 // per-frame pose broadcast. No avatars: opponents are the real people in the
 // room; the app only knows where their iPad is in the shared AR world.
@@ -1161,7 +1167,7 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
             neutral: Float(game?.colourNeutralTolerance ?? 10),
             torsoWidth: Float(game?.torsoRealWidth ?? 0.40),
             requirePerson: game?.requirePerson ?? true,
-            negatives: ColourProfileStore.shared.negatives()
+            negatives: ColourProfileStore.shared.roomNegatives()
         )
     }
 
@@ -1464,10 +1470,10 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
     func captureColourSample(
         targetID: String,
         side: ColourSide,
-        completion: @escaping (Result<[ColourCluster], String>) -> Void
+        completion: @escaping (Result<[ColourCluster], ColourSampleError>) -> Void
     ) {
         guard let frame = sceneView?.session.currentFrame else {
-            completion(.failure("NO AR FRAME"))
+            completion(.failure(ColourSampleError(message: "NO AR FRAME")))
             return
         }
         let aim = colourAim(frame)
@@ -1478,21 +1484,25 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
         colourQueue.async { [weak self] in
             guard let self else { return }
             guard let upright = PersonReID.uprightImage(buffer, orientation: orientation) else {
-                DispatchQueue.main.async { completion(.failure("NO AR FRAME")) }
+                DispatchQueue.main.async {
+                    completion(.failure(ColourSampleError(message: "NO AR FRAME")))
+                }
                 return
             }
             switch ColourDetector.sampleTorso(image: upright, aim: point) {
             case .sample(let clusters, _):
                 DispatchQueue.main.async { completion(.success(clusters)) }
             case .failure(let why):
-                DispatchQueue.main.async { completion(.failure(why)) }
+                DispatchQueue.main.async {
+                    completion(.failure(ColourSampleError(message: why)))
+                }
             }
         }
     }
 
-    func captureBackgroundSample(completion: @escaping (Result<ColourCluster, String>) -> Void) {
+    func captureBackgroundSample(completion: @escaping (Result<ColourCluster, ColourSampleError>) -> Void) {
         guard let frame = sceneView?.session.currentFrame else {
-            completion(.failure("NO AR FRAME"))
+            completion(.failure(ColourSampleError(message: "NO AR FRAME")))
             return
         }
         let aim = colourAim(frame)
@@ -1502,14 +1512,16 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
 
         colourQueue.async {
             guard let upright = PersonReID.uprightImage(buffer, orientation: orientation) else {
-                DispatchQueue.main.async { completion(.failure("NO AR FRAME")) }
+                DispatchQueue.main.async {
+                    completion(.failure(ColourSampleError(message: "NO AR FRAME")))
+                }
                 return
             }
             if let cluster = ColourDetector.sampleBackground(image: upright, aim: point) {
                 DispatchQueue.main.async { completion(.success(cluster)) }
             } else {
                 DispatchQueue.main.async {
-                    completion(.failure("NOTHING TO SAMPLE — AIM AT THE WALL"))
+                    completion(.failure(ColourSampleError(message: "NOTHING TO SAMPLE — AIM AT THE WALL")))
                 }
             }
         }

@@ -191,12 +191,11 @@ final class ColourProfileStore {
         return profiles[id]?.clusters.max(by: { $0.weight < $1.weight })
     }
 
-    func negatives() -> [ColourCluster] {
+    func roomNegatives() -> [ColourCluster] {
         lock.lock()
         defer { lock.unlock() }
         return negatives
     }
-
     // MARK: - write
 
     // Merge repeats instead of appending them: a second sample of the same

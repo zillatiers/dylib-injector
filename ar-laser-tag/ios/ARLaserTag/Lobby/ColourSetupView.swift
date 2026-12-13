@@ -400,8 +400,8 @@ struct ColourSetupOverlay: View {
                 note = "\(entry.name.uppercased()) \(side.label) · \(clusters.count) cluster\(clusters.count == 1 ? "" : "s") · \(samples) sample\(samples == 1 ? "" : "s")"
                 noteOK = true
             case .failure(let why):
-                Diag.log("colour sample \(entry.name) side=\(side.rawValue) failed=\(why)")
-                note = "\(entry.name.uppercased()) \(side.label) · \(why)"
+                Diag.log("colour sample \(entry.name) side=\(side.rawValue) failed=\(why.message)")
+                note = "\(entry.name.uppercased()) \(side.label) · \(why.message)"
                 noteOK = false
             }
         }
@@ -426,7 +426,7 @@ struct ColourSetupOverlay: View {
                 note = "BACKGROUND \(cluster.hex) STORED AS NEGATIVE"
                 noteOK = true
             case .failure(let why):
-                note = why
+                note = why.message
                 noteOK = false
             }
         }
