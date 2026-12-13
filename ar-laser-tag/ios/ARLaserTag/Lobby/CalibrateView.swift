@@ -23,16 +23,20 @@ struct CalibrateOverlay: View {
                 crosshair
                     .position(x: geo.size.width / 2, y: geo.size.height / 2)
 
-                VStack(spacing: 16) {
-                    topBar
-                    Spacer(minLength: 0)
-                    if !calibrator.verdict.isEmpty {
-                        verdictCard
+                // The section re-renders every second so the pose ages next to
+                // each name stay honest while the player reads them.
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    VStack(spacing: 16) {
+                        topBar
+                        Spacer(minLength: 0)
+                        if !calibrator.verdict.isEmpty {
+                            verdictCard
+                        }
+                        targetList
                     }
-                    targetList
+                    .padding(.horizontal, 28)
+                    .padding(.vertical, 22)
                 }
-                .padding(.horizontal, 28)
-                .padding(.vertical, 22)
             }
         }
         .statusBarHidden(true)
@@ -137,11 +141,12 @@ struct CalibrateOverlay: View {
                     .multilineTextAlignment(.center)
             }
 
-            if calibrator.verdictOK == false {
-                Text("Both players stand still, wait for the AR worlds to merge, then try again.")
+            if !calibrator.hint.isEmpty {
+                Text(calibrator.hint)
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(Theme.text.opacity(0.85))
                     .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(16)
@@ -164,6 +169,19 @@ struct CalibrateOverlay: View {
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundColor(Theme.dim)
                     .padding(.vertical, 12)
+            } else {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("IF A NAME SAYS NO POSE")
+                        .font(.system(size: 9, weight: .heavy))
+                        .tracking(1.6)
+                        .foregroundColor(Theme.dim)
+                    Text("This iPad has not received that player's AR position. Both apps must be open on the squad screen — a position goes out four times a second, and a backgrounded iPad, a locked screen or a dropped link stops it.")
+                        .font(.system(size: 10))
+                        .foregroundColor(Theme.dim.opacity(0.9))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, 4)
             }
         }
         .padding(14)
@@ -193,18 +211,22 @@ struct CalibrateOverlay: View {
                         .font(.system(size: 16, weight: .heavy))
                         .tracking(0.6)
                         .foregroundColor(Theme.text)
-                    if let report {
-                        Text(report.ok
-                             ? "CONFIRMED FROM THIS iPad"
-                             : String(format: "MISMATCH · %.1f m", report.errorMetres))
+                    HStack(spacing: 6) {
+                        Text(poseLabel(entry))
                             .font(.system(size: 10, weight: .heavy))
                             .tracking(1)
-                            .foregroundColor(report.ok ? Theme.accent : Theme.warn)
-                    } else {
-                        Text("NOT CHECKED YET")
-                            .font(.system(size: 10, weight: .heavy))
-                            .tracking(1)
-                            .foregroundColor(Theme.dim)
+                            .foregroundColor(poseColor(entry))
+                        if let report {
+                            Text("·")
+                                .font(.system(size: 10))
+                                .foregroundColor(Theme.dim)
+                            Text(report.ok
+                                 ? "CONFIRMED"
+                                 : String(format: "MISMATCH · %.1f m", report.errorMetres))
+                                .font(.system(size: 10, weight: .heavy))
+                                .tracking(1)
+                                .foregroundColor(report.ok ? Theme.accent : Theme.warn)
+                        }
                     }
                 }
 
@@ -230,5 +252,18 @@ struct CalibrateOverlay: View {
         }
         .buttonStyle(.plain)
         .disabled(calibrator.busy)
+    }
+
+    // Live link state per name: POSE LIVE when one arrived within the last
+    // second, a climbing age when it went quiet, and a hard warning when this
+    // iPad has never seen that player at all.
+    private func poseLabel(_ entry: RosterEntry) -> String {
+        guard let age = game.poseAge(entry.id) else { return "NO POSE YET" }
+        return age <= 1.0 ? "POSE LIVE" : String(format: "POSE %.1f s", age)
+    }
+
+    private func poseColor(_ entry: RosterEntry) -> Color {
+        guard let age = game.poseAge(entry.id) else { return Theme.warn }
+        return age <= 2.0 ? Theme.dim : Theme.warn
     }
 }

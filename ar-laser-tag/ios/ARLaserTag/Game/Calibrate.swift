@@ -33,6 +33,9 @@ final class CalibrateController: ObservableObject {
     @Published var verdict: String = ""
     @Published var verdictOK: Bool? = nil
     @Published var detail: String = ""
+    // What to do about the verdict. Every failure gets its own line, because
+    // "no pose" and "mismatch" are different problems with different fixes.
+    @Published var hint: String = ""
 
     private weak var ar: ARController?
     private weak var game: GameModel?
@@ -49,13 +52,23 @@ final class CalibrateController: ObservableObject {
         guard let frame = ar.currentFrame() else {
             verdict = "NO AR FRAME"
             verdictOK = false
-            detail = "The camera is not running. Close and reopen the app."
+            detail = "The camera is not running."
+            hint = "Close the app completely and reopen it. If it still says NO AR FRAME, the camera permission was denied in Settings."
             return
         }
         guard let pose = game.livePose(entry.id, maxAge: 2.0) else {
-            verdict = "NO POSE · \(entry.name.uppercased())"
+            busy = false
             verdictOK = false
-            detail = "This iPad cannot place \(entry.name.uppercased()) right now. Wait for the link, then try again."
+            let age = game.poseAge(entry.id)
+            if let age {
+                verdict = String(format: "POSE STALE · %@", entry.name.uppercased())
+                detail = String(format: "%@'s iPad last sent its position %.1f s ago and then stopped.", entry.name.uppercased(), age)
+            } else {
+                verdict = "NO POSE · \(entry.name.uppercased())"
+                detail = "This iPad has never received \(entry.name.uppercased())'s AR position."
+            }
+            hint = Self.poseHelp(age: age, game: game)
+            Diag.log("calibrate pose missing to=\(entry.name) age=\(age.map { String(format: "%.1f", $0) } ?? "never") peers=\(game.connectedCount) roster=\(game.roster.count)")
             return
         }
 
@@ -63,6 +76,7 @@ final class CalibrateController: ObservableObject {
         verdict = "CHECKING \(entry.name.uppercased())…"
         verdictOK = nil
         detail = ""
+        hint = ""
 
         let camera = frame.camera
         let res = camera.imageResolution
@@ -146,7 +160,8 @@ final class CalibrateController: ObservableObject {
         guard !persons.isEmpty else {
             verdict = "NO PERSON · \(entry.name.uppercased())"
             verdictOK = false
-            detail = "Nobody detected in frame. Point the camera at \(entry.name.uppercased()) and try again."
+            detail = "Nobody detected in frame."
+            hint = "Point the camera at \(entry.name.uppercased()) so the whole body is visible, 2–5 m away, and hold still."
             Diag.log("calibrate \(name(game, game.myID))->\(entry.name) skipped=no person")
             return
         }
@@ -162,7 +177,8 @@ final class CalibrateController: ObservableObject {
         guard pixelHeight > 40, focal > 0 else {
             verdict = "NO PERSON · \(entry.name.uppercased())"
             verdictOK = false
-            detail = "The person is too small in frame. Stand closer."
+            detail = "The person is too small in frame."
+            hint = "Stand closer until the whole body fills more of the frame, then tap again."
             Diag.log("calibrate \(name(game, game.myID))->\(entry.name) skipped=small box")
             return
         }
@@ -179,8 +195,25 @@ final class CalibrateController: ObservableObject {
             ? "CONFIRMED · \(entry.name.uppercased())"
             : String(format: "MISMATCH · %@ · %.1f m", entry.name.uppercased(), error)
         verdictOK = ok
+        hint = ok ? "" : "Both players stand still, wait for the AR worlds to merge, then try again."
 
         game.reportCalibration(to: entry.id, ok: ok, errorMetres: error)
+    }
+
+    // Why a name can say NO POSE: the other iPad's AR position never arrived,
+    // or stopped arriving. Poses leave the AR session four times a second, so
+    // silence is almost always a dropped link or a paused session.
+    private static func poseHelp(age: TimeInterval?, game: GameModel) -> String {
+        if game.roster.count < 2 {
+            return "The squad only lists you — the other iPad has not joined yet. Wait for it to appear on the SQUAD list, then tap again."
+        }
+        if game.connectedCount == 0 {
+            return "No iPad is connected right now. One of you dropped out: tap Leave on both iPads, then host and join again."
+        }
+        if age != nil {
+            return "That iPad stopped sending. Bring AR Laser Tag back to the foreground on it and keep the screen awake — a backgrounded app pauses the AR session, and the positions stop with it."
+        }
+        return "The other iPad is connected but has not sent a position yet. Keep both apps open on the squad screen for a few seconds, then tap again."
     }
 
     private func name(_ game: GameModel, _ id: String) -> String {
