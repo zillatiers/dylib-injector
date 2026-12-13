@@ -74,27 +74,48 @@ final class CalibrateController: ObservableObject {
         let device = SIMD3<Float>(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
         let poseDistance = simd_length(device - origin)
 
-        // ARKit's captured image is landscape; a portrait iPad needs it turned
-        // a quarter clockwise. Vision and projectPoint must use the SAME
-        // orientation and the same viewport or the box and the point do not
-        // share coordinates.
-        let orientation: CGImagePropertyOrientation = .right
-        let viewport = CGSize(width: res.height, height: res.width)
-        let projected = camera.projectPoint(device, orientation: orientation, viewportSize: viewport)
+        // ARKit's captured image is landscape. This app is landscape-only, so
+        // the buffer is already upright on one landscape side and upside down
+        // on the other: .up or .down, never the portrait .right. The window
+        // scene knows which side. UIKit swaps the two enums
+        // (UI.landscapeRight == UIDevice.landscapeLeft), and landscapeLeft is
+        // the buffer-upright side, so UI.landscapeRight maps to .up.
+        let interface = ar.interfaceOrientation()
+        let visionOrientation: CGImagePropertyOrientation
+        let oriented: CGSize
+        switch interface {
+        case .portraitUpsideDown:
+            visionOrientation = .left
+            oriented = CGSize(width: res.height, height: res.width)
+        case .landscapeLeft:
+            visionOrientation = .down
+            oriented = CGSize(width: res.width, height: res.height)
+        case .landscapeRight:
+            visionOrientation = .up
+            oriented = CGSize(width: res.width, height: res.height)
+        default:
+            visionOrientation = .right
+            oriented = CGSize(width: res.height, height: res.width)
+        }
+
+        // The projection viewport must carry the image's own aspect, or the
+        // point is scaled into a crop the Vision box never sees.
+        let projected = camera.projectPoint(device, orientation: interface, viewportSize: oriented)
         let projectedPoint = CGPoint(
-            x: projected.x / viewport.width,
-            y: 1 - projected.y / viewport.height
+            x: projected.x / oriented.width,
+            y: 1 - projected.y / oriented.height
         )
 
-        // Rotated portrait: the vertical axis is the sensor's x axis, so the
-        // focal length that pairs with a pixel height is fx, not fy.
-        let focal = camera.intrinsics[0][0]
+        // Apparent height is measured along the oriented image's vertical
+        // axis: sensor y in landscape, sensor x in portrait.
+        let verticalAxis = (interface == .portrait || interface == .portraitUpsideDown) ? 0 : 1
+        let focal = camera.intrinsics[verticalAxis][verticalAxis]
         let profile = game.bodyProfile(for: entry.id)
         let personHeight = min(2.05, max(1.25, profile.height))
         let pixelBuffer = frame.capturedImage
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let persons = Self.findPeople(pixelBuffer, orientation: orientation)
+            let persons = Self.findPeople(pixelBuffer, orientation: visionOrientation)
             DispatchQueue.main.async {
                 self?.evaluate(
                     entry: entry,
@@ -102,7 +123,7 @@ final class CalibrateController: ObservableObject {
                     projected: projectedPoint,
                     poseDistance: poseDistance,
                     focal: focal,
-                    viewportHeight: Float(viewport.height),
+                    viewportHeight: Float(oriented.height),
                     personHeight: personHeight,
                     game: game
                 )

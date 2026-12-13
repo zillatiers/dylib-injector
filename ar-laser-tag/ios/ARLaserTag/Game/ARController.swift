@@ -142,6 +142,13 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
         sceneView?.session.currentFrame
     }
 
+    // Which landscape side the interface is on. The app is landscape-only, but
+    // both sides are allowed and they need different image rotations, so the
+    // calibration asks the window instead of assuming. Main thread only.
+    func interfaceOrientation() -> UIInterfaceOrientation {
+        sceneView?.window?.windowScene?.interfaceOrientation ?? .landscapeRight
+    }
+
     // Raw camera frame as an image, without the SceneKit render. Fallback for a
     // snapshot that comes back black (the mini occasionally hands one over
     // while the render tree is settling). Main thread only, like snapshot().
