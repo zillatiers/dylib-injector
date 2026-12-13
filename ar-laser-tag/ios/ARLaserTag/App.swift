@@ -39,6 +39,11 @@ struct RootView: View {
                     // name buttons, so the player points at a person.
                     CalibrateOverlay(ar: ar)
                         .transition(.opacity)
+                } else if game.reidTestOpen {
+                    // Matcher bench: live camera behind the crosshair, no
+                    // networking, reads the local photo gallery.
+                    ReIDTestOverlay(ar: ar)
+                        .transition(.opacity)
                 } else {
                     LobbyView(ar: ar)
                 }
@@ -48,6 +53,7 @@ struct RootView: View {
         }
         .animation(.easeInOut(duration: 0.18), value: game.scanTarget)
         .animation(.easeInOut(duration: 0.18), value: game.calibrateOpen)
+        .animation(.easeInOut(duration: 0.18), value: game.reidTestOpen)
         .statusBarHidden(true)
         .onAppear {
             ar.attach(to: game)

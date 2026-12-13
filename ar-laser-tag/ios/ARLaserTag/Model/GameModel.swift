@@ -98,6 +98,9 @@ final class GameModel: ObservableObject {
     // Pre-round calibration. Each device reports what it saw for a directed
     // pair; the host gates START until every pair is confirmed both ways.
     @Published var calibrateOpen = false
+    // Re-ID bench routing: live camera and the matcher test screen. Local
+    // only — it reads the photos this device already has.
+    @Published var reidTestOpen = false
     @Published var calibrations: [String: CalibrationReport] = [:]
     @Published var calibrationOverride = false
 
@@ -191,6 +194,7 @@ final class GameModel: ObservableObject {
         isHost = false
         phase = .lobby
         scanTarget = nil
+        reidTestOpen = false
         roster = []
         poses = [:]
         posesAt = [:]
@@ -244,6 +248,7 @@ final class GameModel: ObservableObject {
         Diag.log("match start roster=\(roster.count) peers=\(connectivity.connectedPeers.count)")
         scanTarget = nil
         calibrateOpen = false
+        reidTestOpen = false
         publishBody()
         startMatchInternal()
         var msg = NetMessage(t: "start")
@@ -449,6 +454,7 @@ final class GameModel: ObservableObject {
                 phase = .playing
                 scanTarget = nil
                 calibrateOpen = false
+                reidTestOpen = false
                 poses = [:]
                 resetSelf()
                 remaining = m.remaining ?? Self.matchSeconds
@@ -517,6 +523,7 @@ final class GameModel: ObservableObject {
             if !isHost {
                 phase = .lobby
                 scanTarget = nil
+                reidTestOpen = false
                 poses = [:]
                 resetSelf()
             }
@@ -734,6 +741,17 @@ final class GameModel: ObservableObject {
 
     func endCalibrate() {
         calibrateOpen = false
+    }
+
+    // MARK: - re-ID test
+
+    func beginReIDTest() {
+        Diag.log("reid test open roster=\(roster.count)")
+        reidTestOpen = true
+    }
+
+    func endReIDTest() {
+        reidTestOpen = false
     }
 
     // Called by the player who just tapped a name: record locally, then tell

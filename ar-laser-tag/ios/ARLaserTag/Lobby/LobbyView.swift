@@ -305,8 +305,8 @@ struct LobbyView: View {
             }
 
             Text(game.isHost
-                 ? "Tap SETUP on a player, set their height, then capture their torso colour. Tap a team chip to move that player."
-                 : "Tap SETUP on a player, set their height, then capture their torso colour.")
+                 ? "Tap SETUP on a player, set their height, then take front, back and face photos. Tap a team chip to move that player."
+                 : "Tap SETUP on a player, set their height, then take front, back and face photos.")
                 .font(.system(size: 11))
                 .foregroundColor(Theme.dim)
                 .fixedSize(horizontal: false, vertical: true)
@@ -316,6 +316,8 @@ struct LobbyView: View {
             }
 
             worldCheck
+
+            reidCheck
 
             Spacer(minLength: 0)
 
@@ -512,6 +514,41 @@ struct LobbyView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
+        }
+        .padding(.top, 2)
+    }
+
+    private var reidCheck: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("RE-ID")
+                    .font(.system(size: 11, weight: .bold))
+                    .tracking(1.6)
+                    .foregroundColor(Theme.dim)
+                Spacer()
+                Button {
+                    game.beginReIDTest()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "person.crop.rectangle")
+                            .font(.system(size: 11, weight: .bold))
+                        Text("RE-ID TEST")
+                            .font(.system(size: 10, weight: .heavy))
+                            .tracking(0.6)
+                    }
+                    .foregroundColor(Color.black.opacity(0.85))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(Theme.accent)
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
+            Text("Bench the matcher before a match: crop whoever is at the crosshair and compare them against the enrolled photos.")
+                .font(.system(size: 10))
+                .foregroundColor(Theme.dim)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.top, 2)
     }

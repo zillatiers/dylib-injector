@@ -103,4 +103,28 @@ enum BodyPhotoStore {
     static func count(for id: String) -> Int {
         BodyPhotoKind.allCases.filter { load($0, for: id) != nil }.count
     }
+
+    // Which views exist on disk for one player, without decoding any of them.
+    // The re-ID gallery uses this to know what it has to embed.
+    static func availableKinds(for id: String) -> [BodyPhotoKind] {
+        BodyPhotoKind.allCases.filter { kind in
+            guard let url = fileURL(for: id, kind: kind) else { return false }
+            return FileManager.default.fileExists(atPath: url.path)
+        }
+    }
+
+    // Fingerprint of one player's photo set: kind, byte size, modification
+    // time. A cached embedding is only reused while this string is unchanged,
+    // so re-enrolling a player rebuilds their prints and nothing else does.
+    static func stamp(for id: String) -> String {
+        var parts: [String] = []
+        for kind in BodyPhotoKind.allCases {
+            guard let url = fileURL(for: id, kind: kind),
+                  let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else { continue }
+            let size = (attrs[.size] as? NSNumber)?.intValue ?? 0
+            let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+            parts.append("\(kind.rawValue):\(size):\(Int(mtime))")
+        }
+        return parts.joined(separator: "|")
+    }
 }
