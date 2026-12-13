@@ -50,11 +50,18 @@ struct GameView: View {
                     .ignoresSafeArea()
                     .allowsHitTesting(false)
 
+                scopeGlass
+                    .allowsHitTesting(false)
+
                 CrosshairView(aiming: game.aiming)
                     .overlay(
                         HitmarkerView()
                             .opacity(showHitmarker ? 1 : 0)
                     )
+                    .allowsHitTesting(false)
+
+                lockLabel
+                    .offset(y: -geo.size.height * 0.22)
                     .allowsHitTesting(false)
 
                 VStack(spacing: 8) {
@@ -217,6 +224,46 @@ struct GameView: View {
             || ar.lastShotReport.hasPrefix("NO POSE")
             || ar.lastShotReport.hasPrefix("SAME TEAM") { return Theme.warn }
         return Theme.dim
+    }
+
+    // E11: the AIM scope is a magnified circular cut of the aim pixel, drawn
+    // behind the HUD crosshair. It never moves a hit; the shot still runs the
+    // full re-ID read.
+    @ViewBuilder
+    private var scopeGlass: some View {
+        if game.useReID, game.useLockOn, game.aiming, game.showScope,
+           let scope = ar.scopeImage {
+            ZStack {
+                Image(uiImage: scope)
+                    .resizable()
+                    .frame(width: 156, height: 156)
+                    .clipShape(Circle())
+                Circle()
+                    .stroke(ar.lockIsEnemy ? Theme.danger : Theme.accent, lineWidth: 1.6)
+                    .frame(width: 156, height: 156)
+                Circle()
+                    .stroke(Color.white.opacity(0.18), lineWidth: 0.8)
+                    .frame(width: 120, height: 120)
+            }
+            .transition(.opacity)
+        }
+    }
+
+    @ViewBuilder
+    private var lockLabel: some View {
+        if game.useReID, game.useLockOn, !ar.lockText.isEmpty {
+            Text(ar.lockText)
+                .font(.system(size: 12, weight: .heavy, design: .monospaced))
+                .tracking(0.8)
+                .foregroundColor(ar.lockIsEnemy ? Theme.danger : Theme.accent)
+                .padding(.horizontal, 13)
+                .padding(.vertical, 7)
+                .background(Color.black.opacity(0.62))
+                .clipShape(Capsule())
+                .overlay(
+                    Capsule().stroke((ar.lockIsEnemy ? Theme.danger : Theme.accent).opacity(0.35), lineWidth: 1)
+                )
+        }
     }
 
     private func diagnosticPill(_ text: String, color: Color) -> some View {

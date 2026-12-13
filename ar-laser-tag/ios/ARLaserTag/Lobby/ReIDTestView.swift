@@ -3,13 +3,15 @@ import UIKit
 import Foundation
 import Combine
 
-// RE-ID TEST — the bench for the matcher before it is allowed to move a hit.
+// RE-ID TEST — the bench that measures the matcher before it is allowed to
+// move a hit.
 //
-// Live camera behind a crosshair, one TEST button, and everything the decision
-// needs in plain sight: the crop the camera cut out, each enrolled player's
-// distance, the gap between best and runner-up, the thresholds being used, and
-// how long the whole read took. Continuous mode runs the same read at ~2 Hz so
-// the operator can walk 3 → 5 → 8 m and watch the numbers move.
+// Live camera behind a crosshair. One TEST runs the exact Phase E read the
+// shot path runs: ROI search, instance isolation, gates, torso and clothing,
+// calibrated match. THIS IS NAME records the components as a genuine sample
+// and NOT A PLAYER records the strongest false match as an impostor. COMPUTE
+// THRESHOLDS places the cut midway between p95(genuine) and p5(impostor); a
+// bucket whose ranges overlap stays NOT SEPARABLE and the lock refuses there.
 //
 // No networking: this screen reads local (own + received) photographs only.
 struct ReIDTestOverlay: View {
@@ -26,10 +28,10 @@ struct ReIDTestOverlay: View {
                     .allowsHitTesting(false)
 
                 crosshair
-                    .position(x: geo.size.width * 0.5, y: geo.size.height * 0.47)
+                    .position(x: geo.size.width * 0.5, y: geo.size.height * 0.5)
                     .allowsHitTesting(false)
 
-                VStack(spacing: 14) {
+                VStack(spacing: 12) {
                     topBar
                     Spacer(minLength: 0)
                     HStack(alignment: .bottom, spacing: 14) {
@@ -89,7 +91,7 @@ struct ReIDTestOverlay: View {
                 Text("RE-ID TEST")
                     .font(.system(size: 26, weight: .black, design: .rounded))
                     .foregroundColor(Theme.text)
-                Text("person crop at the crosshair · matched against the enrolled photographs")
+                Text("calibration bench · the same read the shot path runs")
                     .font(.system(size: 12))
                     .foregroundColor(Theme.dim)
             }
@@ -107,7 +109,7 @@ struct ReIDTestOverlay: View {
                         .font(.system(size: 9, weight: .heavy))
                         .tracking(1.6)
                         .foregroundColor(Theme.dim)
-                    Text("\(model.enrolledPlayers) players · \(model.enrolledShots) shots")
+                    Text("\(model.enrolledPlayers) players · \(model.enrolledSamples) samples")
                         .font(.system(size: 12, weight: .bold, design: .rounded))
                         .foregroundColor(model.enrolledPlayers > 0 ? Theme.accent : Theme.warn)
                 }
@@ -126,23 +128,39 @@ struct ReIDTestOverlay: View {
     // MARK: controls
 
     private var controlsCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            sliderRow(
-                "MAX DISTANCE",
-                value: model.maxDistance,
-                range: 0.10...1.00,
-                step: 0.01,
-                format: "%.2f",
-                set: { model.maxDistance = $0 }
-            )
-            sliderRow(
-                "MIN GAP (MARGIN)",
-                value: model.margin,
-                range: 0.00...0.30,
-                step: 0.005,
-                format: "%.3f",
-                set: { model.margin = $0 }
-            )
+        VStack(alignment: .leading, spacing: 11) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("TRUE RANGE (M)")
+                        .font(.system(size: 9, weight: .heavy))
+                        .tracking(1.6)
+                        .foregroundColor(Theme.dim)
+                    TextField("5.0", value: $model.trueRange, format: .number.precision(.fractionLength(1)))
+                        .keyboardType(.decimalPad)
+                        .font(.system(size: 14, weight: .bold, design: .monospaced))
+                        .foregroundColor(Theme.text)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(Color.white.opacity(0.06))
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .frame(width: 84)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("MIN PERSON PX")
+                        .font(.system(size: 9, weight: .heavy))
+                        .tracking(1.6)
+                        .foregroundColor(Theme.dim)
+                    HStack(spacing: 8) {
+                        Slider(value: $model.minPixels, in: 40...180, step: 5)
+                            .tint(Theme.accent)
+                            .frame(width: 140)
+                        Text(String(format: "%.0f", model.minPixels))
+                            .font(.system(size: 12, weight: .bold, design: .monospaced))
+                            .foregroundColor(Theme.text)
+                    }
+                }
+            }
 
             HStack(spacing: 10) {
                 Button {
@@ -150,12 +168,12 @@ struct ReIDTestOverlay: View {
                 } label: {
                     HStack(spacing: 8) {
                         Image(systemName: "viewfinder")
-                        Text(model.busy ? "MATCHING…" : "TEST")
+                        Text(model.busy ? "READING…" : "TEST")
                             .font(.system(size: 15, weight: .heavy))
                             .tracking(0.8)
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 13)
+                    .padding(.vertical, 12)
                     .background(Theme.accent)
                     .foregroundColor(Color.black.opacity(0.85))
                     .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
@@ -176,7 +194,7 @@ struct ReIDTestOverlay: View {
                             .tracking(0.6)
                     }
                     .padding(.horizontal, 12)
-                    .padding(.vertical, 13)
+                    .padding(.vertical, 12)
                     .background(Color.black.opacity(0.55))
                     .foregroundColor(Theme.text)
                     .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
@@ -194,13 +212,111 @@ struct ReIDTestOverlay: View {
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
 
-            Text(String(format: "%.0f ms · max %.2f · gap %.3f", model.ms, model.maxDistance, model.margin))
+            Text(String(format: "%.0f ms · bucket %@ · margin %.2f",
+                        model.ms,
+                        model.bucketLabel,
+                        model.calibration.marginValue))
                 .font(.system(size: 9, weight: .heavy))
                 .tracking(1.2)
                 .foregroundColor(Theme.dim.opacity(0.85))
+
+            Divider().overlay(Theme.stroke)
+
+            HStack(spacing: 10) {
+                Menu {
+                    ForEach(game.roster) { entry in
+                        Button("THIS IS \(entry.name.uppercased())") {
+                            model.markGenuine(id: entry.id)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.seal")
+                        Text("THIS IS …")
+                            .font(.system(size: 12, weight: .heavy))
+                            .tracking(0.5)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .frame(maxWidth: .infinity)
+                    .background(Theme.accent.opacity(0.18))
+                    .foregroundColor(Theme.accent)
+                    .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .stroke(Theme.accent.opacity(0.35), lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(model.busy || game.roster.isEmpty)
+
+                Button {
+                    model.markImpostor()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "xmark.seal")
+                        Text("NOT A PLAYER")
+                            .font(.system(size: 12, weight: .heavy))
+                            .tracking(0.5)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .frame(maxWidth: .infinity)
+                    .background(Theme.danger.opacity(0.16))
+                    .foregroundColor(Theme.danger)
+                    .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .stroke(Theme.danger.opacity(0.35), lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(model.busy)
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    model.compute()
+                } label: {
+                    Text("COMPUTE THRESHOLDS")
+                        .font(.system(size: 11, weight: .heavy))
+                        .tracking(0.8)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .frame(maxWidth: .infinity)
+                        .background(Color.white.opacity(0.08))
+                        .foregroundColor(Theme.text)
+                        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .stroke(Theme.stroke, lineWidth: 1)
+                        )
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    model.reset()
+                } label: {
+                    Text("RESET")
+                        .font(.system(size: 11, weight: .heavy))
+                        .tracking(0.8)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(Color.black.opacity(0.55))
+                        .foregroundColor(Theme.warn)
+                        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .stroke(Theme.stroke, lineWidth: 1)
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+
+            bucketTable
         }
         .padding(16)
-        .frame(width: 380)
+        .frame(width: 420)
         .background(Color.black.opacity(0.62))
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
@@ -209,41 +325,42 @@ struct ReIDTestOverlay: View {
         )
     }
 
-    private func sliderRow(
-        _ title: String,
-        value: Double,
-        range: ClosedRange<Double>,
-        step: Double,
-        format: String,
-        set: @escaping (Double) -> Void
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text(title)
-                    .font(.system(size: 10, weight: .heavy))
-                    .tracking(1.6)
-                    .foregroundColor(Theme.dim)
-                Spacer()
-                Text(String(format: format, value))
-                    .font(.system(size: 12, weight: .bold, design: .rounded))
-                    .foregroundColor(Theme.text)
+    private var bucketTable: some View {
+        VStack(spacing: 5) {
+            ForEach(ReIDBucket.allCases, id: \.rawValue) { bucket in
+                let entry = model.calibration.bucket(bucket)
+                HStack(spacing: 8) {
+                    Text(bucket.label)
+                        .font(.system(size: 11, weight: .heavy, design: .monospaced))
+                        .foregroundColor(Theme.text)
+                        .frame(width: 62, alignment: .leading)
+                    Text("g \(entry?.genuine.count ?? 0) · i \(entry?.impostor.count ?? 0)")
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .foregroundColor(Theme.dim)
+                    Spacer(minLength: 4)
+                    Text(model.thresholdText(bucket))
+                        .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                        .foregroundColor(model.thresholdColor(bucket))
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Color.white.opacity(0.04))
+                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
             }
-            Slider(value: Binding(get: { value }, set: set), in: range, step: step)
-                .tint(Theme.accent)
         }
     }
 
     // MARK: results
 
     private var resultsCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 18) {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 16) {
+                metricBlock("RESULT", model.reason.uppercased(),
+                            "px \(String(format: "%.0f", model.pixelHeight)) · \(model.bucketLabel)")
                 metricBlock("BEST", model.bestName,
-                            model.bestName == "—" ? "—" : String(format: "d=%.3f", model.bestDistance))
-                metricBlock("SECOND", model.secondName,
-                            model.secondName == "—" ? "—" : String(format: "d=%.3f", model.secondDistance))
-                metricBlock("GAP", model.secondName == "—" ? "—" : String(format: "%.3f", model.gap),
-                            "accept ≥ \(String(format: "%.3f", model.margin))")
+                            model.bestName == "—" ? "—" : String(format: "norm %.3f", model.bestNorm))
+                metricBlock("RANGE", model.estimatedRange > 0 ? String(format: "~%.1f m", model.estimatedRange) : "—",
+                            String(format: "true %.1f m", model.trueRange))
                 Spacer(minLength: 0)
                 verdictChip
             }
@@ -254,7 +371,7 @@ struct ReIDTestOverlay: View {
             }
         }
         .padding(16)
-        .frame(maxWidth: 640)
+        .frame(maxWidth: 660)
         .background(Color.black.opacity(0.62))
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
@@ -315,7 +432,7 @@ struct ReIDTestOverlay: View {
                             .foregroundColor(Theme.dim)
                     )
             }
-            Text("CROP")
+            Text("ISOLATED")
                 .font(.system(size: 8, weight: .heavy))
                 .tracking(1.4)
                 .foregroundColor(Theme.dim)
@@ -340,9 +457,21 @@ struct ReIDTestOverlay: View {
                                 .foregroundColor(row.isBest ? Theme.accent : Theme.text)
                                 .lineLimit(1)
                             Spacer(minLength: 4)
-                            Text(String(format: "%.3f", row.distance))
-                                .font(.system(size: 12, weight: .bold, design: .monospaced))
-                                .foregroundColor(row.isBest ? Theme.accent : Theme.dim)
+                            Text(String(format: "w %.2f  t %.2f  c %.2f",
+                                        row.whole, row.torso, row.colour))
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .foregroundColor(Theme.dim)
+                            Text(String(format: "n %.2f", row.norm))
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                .foregroundColor(row.isBest ? Theme.accent : Theme.text)
+                            Text(row.passes ? "PASS" : "FAIL")
+                                .font(.system(size: 8, weight: .heavy))
+                                .tracking(0.8)
+                                .foregroundColor(row.passes ? Color.black.opacity(0.8) : Theme.dim)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3)
+                                .background(row.passes ? Theme.accent : Color.white.opacity(0.08))
+                                .clipShape(Capsule())
                             if row.isBest {
                                 Text("BEST")
                                     .font(.system(size: 8, weight: .heavy))
@@ -361,33 +490,40 @@ struct ReIDTestOverlay: View {
                     }
                 }
             }
-            .frame(maxHeight: 146)
+            .frame(maxHeight: 150)
         }
     }
 }
 
 // MARK: - model
 
-// Owns one live read: grab the frame on the main thread, do Vision on its own
-// queue, publish the result. Continuous mode ticks at 2 Hz and skips a tick
-// while the previous one is still running.
+// Owns one live read and the persisted calibration. Vision runs off the main
+// thread; marking a sample only records what that read measured, so a bucket
+// is built from real readings rather than guesses.
 final class ReIDTestModel: ObservableObject {
     struct Row: Identifiable {
         let id: String
         let name: String
-        let distance: Float
+        let whole: Float
+        let torso: Float
+        let colour: Float
+        let norm: Float
+        let passes: Bool
         let isBest: Bool
     }
 
-    @Published var maxDistance: Double = 0.45
-    @Published var margin: Double = 0.04
+    @Published var trueRange: Double = 5
+    @Published var minPixels: Double = Double(PersonReID.minPersonPixels) {
+        didSet { PersonReID.minPersonPixels = CGFloat(minPixels) }
+    }
     @Published var rows: [Row] = []
     @Published var crop: UIImage?
     @Published var bestName = "—"
-    @Published var secondName = "—"
-    @Published var bestDistance: Float = 0
-    @Published var secondDistance: Float = 0
-    @Published var gap: Float = 0
+    @Published var bestNorm: Float = 0
+    @Published var estimatedRange: Float = 0
+    @Published var pixelHeight: CGFloat = 0
+    @Published var bucketLabel = "—"
+    @Published var reason = "—"
     @Published var accepted = false
     @Published var ms: Double = 0
     @Published var message = "TAP TEST TO READ THE CROSSHAIR"
@@ -395,16 +531,21 @@ final class ReIDTestModel: ObservableObject {
     @Published var building = false
     @Published var continuous = false
     @Published var enrolledPlayers = 0
-    @Published var enrolledShots = 0
+    @Published var enrolledSamples = 0
+    @Published var calibration = ReIDCalibrationStore.shared.current
 
     private weak var ar: ARController?
     private weak var game: GameModel?
     private let queue = DispatchQueue(label: "arlasertag.reid.test", qos: .userInitiated)
+    private let store = ReIDCalibrationStore.shared
     private var timer: Timer?
+    private var lastReading: PersonReID.Reading?
 
     func begin(with ar: ARController, game: GameModel) {
         self.ar = ar
         self.game = game
+        minPixels = Double(PersonReID.minPersonPixels)
+        calibration = store.current
         refreshGallery()
     }
 
@@ -429,16 +570,14 @@ final class ReIDTestModel: ObservableObject {
             self.building = false
             let snap = ReIDGallery.shared.snapshot()
             self.enrolledPlayers = snap.count
-            self.enrolledShots = snap.values.reduce(0) {
-                $0 + $1.bodies.count + ($1.face == nil ? 0 : 1)
-            }
+            self.enrolledSamples = snap.values.reduce(0) { $0 + $1.samples.count }
             let elapsed = (CACurrentMediaTime() - started) * 1000
             if snap.isEmpty {
                 self.message = "GALLERY EMPTY — ENROL A PLAYER FIRST"
             } else {
                 self.message = String(format: "GALLERY READY · %d PLAYERS · %.0f ms", snap.count, elapsed)
             }
-            Diag.log("reid gallery players=\(snap.count) shots=\(self.enrolledShots) ms=\(Int(elapsed))")
+            Diag.log("reid gallery players=\(snap.count) samples=\(self.enrolledSamples) ms=\(Int(elapsed))")
         }
     }
 
@@ -457,100 +596,221 @@ final class ReIDTestModel: ObservableObject {
 
     func runTest() {
         guard !busy, !building else { return }
-        guard let ar, let frame = ar.currentFrame() else {
+        guard let ar, let game, let frame = ar.currentFrame() else {
             message = "NO AR FRAME"
             Diag.log("reid test frame=none")
             return
         }
-        let enrolled = Array(ReIDGallery.shared.snapshot().values)
+        let enrolled = ReIDGallery.shared.snapshot()
+            .filter { $0.key != game.myID }
+            .map { $0.value }
         guard !enrolled.isEmpty else {
             message = "GALLERY EMPTY — ENROL A PLAYER FIRST"
             return
         }
 
-        let pixelBuffer = frame.capturedImage
+        let buffer = frame.capturedImage
         let orientation = PersonReID.visionOrientation(for: ar.interfaceOrientation())
-        let maxD = Float(maxDistance)
-        let marginF = Float(margin)
+        let aim = ar.aimPixel(frame: frame)
+        let fy = frame.camera.intrinsics[1][1]
+        let calibration = store.current
+        let minPx = CGFloat(minPixels)
         let started = CACurrentMediaTime()
 
         busy = true
-        message = "MATCHING…"
+        message = "READING…"
 
         queue.async { [weak self] in
-            let crop = PersonReID.personCrop(pixelBuffer: pixelBuffer, orientation: orientation)
-            guard let crop else {
+            guard let self else { return }
+            guard let upright = PersonReID.uprightImage(buffer, orientation: orientation) else {
                 let elapsed = (CACurrentMediaTime() - started) * 1000
                 DispatchQueue.main.async {
-                    guard let self else { return }
-                    self.busy = false
-                    self.crop = nil
-                    self.rows = []
-                    self.accepted = false
-                    self.ms = elapsed
-                    self.message = "NO PERSON AT CROSSHAIR"
-                    Diag.log("reid test crop=none ms=\(Int(elapsed))")
+                    self.finish(nil, elapsed: elapsed)
                 }
                 return
             }
 
-            let result = PersonReID.match(
-                crop: crop,
+            let reading = PersonReID.read(
+                upright: upright,
+                aim: aim,
                 enrolled: enrolled,
-                maxDistance: maxD,
-                margin: marginF
+                calibration: calibration,
+                minPixels: minPx,
+                fy: fy
             )
-            let thumb = UIImage(cgImage: crop)
             let elapsed = (CACurrentMediaTime() - started) * 1000
             DispatchQueue.main.async {
-                guard let self else { return }
-                self.busy = false
-                self.ms = elapsed
-                self.crop = thumb
-                guard let result else {
-                    self.rows = []
-                    self.accepted = false
-                    self.message = "EMBEDDING FAILED"
-                    Diag.log("reid test embed=none ms=\(Int(elapsed))")
-                    return
-                }
-                self.apply(result)
+                self.finish(reading, elapsed: elapsed, calibration: calibration)
             }
         }
     }
 
-    private func apply(_ result: PersonReID.Match) {
-        rows = result.rows.map { row in
+    private func finish(
+        _ reading: PersonReID.Reading?,
+        elapsed: Double,
+        calibration: ReIDCalibration? = nil
+    ) {
+        busy = false
+        ms = elapsed
+        guard let reading else {
+            crop = nil
+            rows = []
+            accepted = false
+            reason = "pose"
+            pixelHeight = 0
+            bucketLabel = "—"
+            bestName = "—"
+            bestNorm = 0
+            estimatedRange = 0
+            lastReading = nil
+            message = "UPRIGHT FAILED"
+            Diag.log("reid test upright=none ms=\(Int(elapsed))")
+            return
+        }
+
+        lastReading = reading
+        crop = reading.isolated.map { UIImage(cgImage: $0) }
+        pixelHeight = reading.pixelHeight
+        bucketLabel = reading.bucket.label
+        reason = reading.reason
+        accepted = reading.accepted
+        bestNorm = reading.best?.norm ?? 0
+        bestName = reading.best.map { name(for: $0.id).uppercased() } ?? "—"
+        var est: Float = 0
+        if let best = reading.best,
+           let height = game?.bodyProfile(for: best.id).height {
+            est = PersonReID.metres(reading: reading, enrolledHeight: height)
+        }
+        estimatedRange = est
+        if let calibration { self.calibration = calibration }
+
+        rows = reading.rows.map { row in
             Row(
                 id: row.id,
                 name: name(for: row.id).uppercased(),
-                distance: row.distance,
-                isBest: row.id == result.bestID
+                whole: row.whole,
+                torso: row.torso,
+                colour: row.colour,
+                norm: row.norm,
+                passes: row.passes,
+                isBest: row.id == reading.best?.id
             )
         }
-        bestName = result.bestID.map { name(for: $0).uppercased() } ?? "—"
-        secondName = result.secondID.map { name(for: $0).uppercased() } ?? "—"
-        bestDistance = result.bestDistance
-        secondDistance = result.secondDistance
-        gap = result.gap
-        accepted = result.accepted
-        message = result.accepted
-            ? "ACCEPT · \(bestName) · \(String(format: "%.3f", result.bestDistance))"
-            : "REJECT · no confident match"
 
-        let marginText = result.secondID == nil
-            ? "inf"
-            : String(format: "%.3f", result.gap)
+        message = "\(reading.reason.uppercased()) · \(reading.bucket.label) · px \(String(format: "%.0f", reading.pixelHeight))"
+        let passText = reading.best?.passes == true ? "true" : "false"
         Diag.log(String(
-            format: "reid test best=%@ d=%.3f second=%@ d=%.3f margin=%@ accept=%@ ms=%d",
+            format: "range true=%.1f est=%.1f px=%.0f best=%@ pass=%@ margin=%.3f",
+            trueRange,
+            est,
+            reading.pixelHeight,
             bestName,
-            result.bestDistance,
-            secondName,
-            result.secondID == nil ? 0 : result.secondDistance,
-            marginText,
-            result.accepted ? "true" : "false",
-            Int(ms)
+            passText,
+            reading.margin
         ))
+        Diag.log(String(
+            format: "reid test reason=%@ bucket=%@ px=%.0f ms=%d",
+            reading.reason,
+            reading.bucket.rawValue,
+            reading.pixelHeight,
+            Int(elapsed)
+        ))
+    }
+
+    // MARK: calibration
+
+    // Record the components this read measured for the chosen player. The
+    // bucket follows the processed ROI height, which is the same number the
+    // live match uses to pick a threshold set.
+    func markGenuine(id: String) {
+        guard let reading = lastReading else {
+            message = "RUN A TEST FIRST"
+            return
+        }
+        guard let row = reading.rows.first(where: { $0.id == id }) else {
+            message = "NO READING FOR \(name(for: id).uppercased())"
+            return
+        }
+        let played = game?.roster.contains(where: { $0.id == id }) ?? false
+        guard played else {
+            message = "PLAYER NOT IN ROSTER"
+            return
+        }
+        let sample = CalibrationSample(
+            whole: row.whole,
+            torso: row.torso,
+            colour: row.colour,
+            px: Float(reading.pixelHeight),
+            lighting: "live",
+            at: Date().timeIntervalSince1970
+        )
+        store.update { $0.add(genuine: true, bucket: reading.bucket, sample: sample) }
+        calibration = store.current
+        let entry = calibration.bucket(reading.bucket)
+        Diag.log("calib bucket=\(reading.bucket.rawValue) genuine=\(entry?.genuine.count ?? 0) impostor=\(entry?.impostor.count ?? 0) gap=\(String(format: "%.3f", entry?.gap ?? 0))")
+        message = "GENUINE \(name(for: id).uppercased()) · \(reading.bucket.label)"
+    }
+
+    // The strongest false match is the sample an impostor would accept on:
+    // the lowest-norm row in this read. Anything else would flatter the cut.
+    func markImpostor() {
+        guard let reading = lastReading, let best = reading.best else {
+            message = "RUN A TEST WITH A CANDIDATE FIRST"
+            return
+        }
+        let sample = CalibrationSample(
+            whole: best.whole,
+            torso: best.torso,
+            colour: best.colour,
+            px: Float(reading.pixelHeight),
+            lighting: "live",
+            at: Date().timeIntervalSince1970
+        )
+        store.update { $0.add(genuine: false, bucket: reading.bucket, sample: sample) }
+        calibration = store.current
+        let entry = calibration.bucket(reading.bucket)
+        Diag.log("calib bucket=\(reading.bucket.rawValue) genuine=\(entry?.genuine.count ?? 0) impostor=\(entry?.impostor.count ?? 0) gap=\(String(format: "%.3f", entry?.gap ?? 0))")
+        message = "IMPOSTOR RECORDED · \(reading.bucket.label)"
+    }
+
+    func compute() {
+        store.update { calibration in
+            calibration.recompute()
+        }
+        calibration = store.current
+        for bucket in ReIDBucket.allCases {
+            let entry = calibration.bucket(bucket)
+            Diag.log("calib bucket=\(bucket.rawValue) genuine=\(entry?.genuine.count ?? 0) impostor=\(entry?.impostor.count ?? 0) gap=\(String(format: "%.3f", entry?.gap ?? 0))")
+        }
+        let usable = ReIDBucket.allCases.filter { calibration.thresholds(for: $0) != nil }
+        message = usable.isEmpty
+            ? "NOT SEPARABLE — NEED 8+8 PER BUCKET WITH SEPARATED RANGES"
+            : "THRESHOLDS SET · \(usable.map { $0.label }.joined(separator: " "))"
+    }
+
+    func reset() {
+        store.replace(ReIDCalibration())
+        calibration = store.current
+        message = "CALIBRATION RESET"
+        Diag.log("calib reset")
+    }
+
+    func thresholdText(_ bucket: ReIDBucket) -> String {
+        guard let entry = calibration.bucket(bucket) else { return "NEED 8+8" }
+        if let thresholds = entry.thresholds {
+            return String(format: "w %.2f t %.2f c %.2f", thresholds.whole, thresholds.torso, thresholds.colour)
+        }
+        if entry.genuine.count < 8 || entry.impostor.count < 8 {
+            return "NEED 8+8"
+        }
+        return "NOT SEPARABLE"
+    }
+
+    func thresholdColor(_ bucket: ReIDBucket) -> Color {
+        guard let entry = calibration.bucket(bucket) else { return Theme.dim }
+        if entry.thresholds != nil { return Theme.accent }
+        if entry.genuine.count >= 8, entry.impostor.count >= 8 { return Theme.danger }
+        return Theme.dim
     }
 
     private func name(for id: String) -> String {

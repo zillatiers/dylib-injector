@@ -79,6 +79,25 @@ final class GameModel: ObservableObject {
         didSet { UserDefaults.standard.set(useReID, forKey: GameModel.reIDKey) }
     }
 
+    // Phase E switches.
+    static let lockOnKey = "reid.lockOn.v1"
+    @Published var useLockOn: Bool = UserDefaults.standard.object(forKey: GameModel.lockOnKey) as? Bool ?? true {
+        didSet { UserDefaults.standard.set(useLockOn, forKey: GameModel.lockOnKey) }
+    }
+
+    static let scopeKey = "reid.scope.v1"
+    @Published var showScope: Bool = UserDefaults.standard.object(forKey: GameModel.scopeKey) as? Bool ?? true {
+        didSet { UserDefaults.standard.set(showScope, forKey: GameModel.scopeKey) }
+    }
+
+    // Off by default: the recommended high-resolution video format can change
+    // the render cadence and the collaboration update rate on the older iPad.
+    // Turn it on only if long-range reads stay LOW RES at the range you play.
+    static let highResKey = "reid.highres.v1"
+    @Published var highResCapture: Bool = UserDefaults.standard.object(forKey: GameModel.highResKey) as? Bool ?? false {
+        didSet { UserDefaults.standard.set(highResCapture, forKey: GameModel.highResKey) }
+    }
+
     // transient hud signals
     @Published var damageFlash = false
     @Published var hitMarkerCounter = 0
@@ -479,7 +498,13 @@ final class GameModel: ObservableObject {
 
         case "hitRequest":
             guard isHost, let by = m.by, let target = m.target, let distance = m.distance else { return }
-            resolveHit(shooter: by, target: target, distance: Double(distance))
+            resolveHit(
+                shooter: by,
+                target: target,
+                distance: Double(distance),
+                confidence: m.confidence ?? 0,
+                estimatedDistance: Double(m.estimatedDistance ?? distance)
+            )
 
         case "hitResult":
             applyHitResult(
@@ -571,20 +596,39 @@ final class GameModel: ObservableObject {
     }
 
     // called by ARController after its own geometric hit test
-    func localHit(targetID: String, distance: Double) {
+    func localHit(
+        targetID: String,
+        distance: Double,
+        confidence: Float = 0,
+        estimatedDistance: Double = 0
+    ) {
         guard phase == .playing, alive else { return }
         if isHost {
-            resolveHit(shooter: myID, target: targetID, distance: distance)
+            resolveHit(
+                shooter: myID,
+                target: targetID,
+                distance: distance,
+                confidence: confidence,
+                estimatedDistance: estimatedDistance
+            )
         } else {
             var msg = NetMessage(t: "hitRequest")
             msg.by = myID
             msg.target = targetID
             msg.distance = Float(distance)
+            msg.confidence = confidence
+            msg.estimatedDistance = Float(estimatedDistance)
             connectivity.send(msg)
         }
     }
 
-    private func resolveHit(shooter: String, target: String, distance: Double) {
+    private func resolveHit(
+        shooter: String,
+        target: String,
+        distance: Double,
+        confidence: Float = 0,
+        estimatedDistance: Double = 0
+    ) {
         guard phase == .playing else { return }
         guard let shooterEntry = roster.first(where: { $0.id == shooter }),
               let targetEntry = roster.first(where: { $0.id == target }) else { return }
@@ -600,6 +644,12 @@ final class GameModel: ObservableObject {
         if let until = deadUntil[target], until > now { return }
         if let last = lastShotAt[shooter], now.timeIntervalSince(last) < Self.fireCooldown { return }
         lastShotAt[shooter] = now
+        if confidence > 0 || estimatedDistance > 0 {
+            Diag.log(String(
+                format: "hit accept shooter=%@ target=%@ d=%.1f est=%.1f conf=%.2f",
+                shooterEntry.name, targetEntry.name, distance, estimatedDistance, confidence
+            ))
+        }
 
         // Full damage inside 15 m: 34 x 3 = 102, so a close tag is always 3 hits.
         // Past that it tapers linearly to 50% of base at maxRange.

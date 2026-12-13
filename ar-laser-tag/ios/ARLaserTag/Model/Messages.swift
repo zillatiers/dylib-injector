@@ -49,6 +49,10 @@ struct NetMessage: Codable {
     var toID: String? = nil
     var ok: Bool? = nil
     var errorMetres: Float? = nil
+    // Phase E adds a re-ID confidence and a range estimate to a hit request.
+    // Optional, so an older host simply resolves the hit by distance as before.
+    var confidence: Float? = nil
+    var estimatedDistance: Float? = nil
 
     init(t: String) {
         self.t = t

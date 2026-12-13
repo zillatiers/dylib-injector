@@ -557,6 +557,40 @@ struct LobbyView: View {
             }
             .toggleStyle(.switch)
             .tint(Theme.accent)
+
+            Toggle(isOn: $game.useLockOn) {
+                Text("Lock-on (5 Hz)")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(Theme.text.opacity(0.9))
+            }
+            .toggleStyle(.switch)
+            .tint(Theme.accent)
+            .disabled(!game.useReID)
+            .opacity(game.useReID ? 1 : 0.5)
+
+            Toggle(isOn: $game.showScope) {
+                Text("AIM scope")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(Theme.text.opacity(0.9))
+            }
+            .toggleStyle(.switch)
+            .tint(Theme.accent)
+
+            Toggle(isOn: $game.highResCapture) {
+                Text("High-res capture (long range)")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(Theme.text.opacity(0.9))
+            }
+            .toggleStyle(.switch)
+            .tint(Theme.accent)
+            .onChange(of: game.highResCapture) { _ in
+                ar.applyHighResolutionSetting()
+            }
+
+            Text("High-res changes the video format and may soften the render or the pose rate. Off by default; use it when a target at your range stays LOW RES.")
+                .font(.system(size: 9))
+                .foregroundColor(Theme.dim.opacity(0.85))
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.top, 2)
     }

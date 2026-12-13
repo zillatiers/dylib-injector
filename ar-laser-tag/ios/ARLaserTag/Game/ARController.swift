@@ -48,6 +48,24 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
     // pulls cannot interleave their reports.
     private let reidShotQueue = DispatchQueue(label: "arlasertag.reid.shot", qos: .userInitiated)
 
+    // Phase E lock-on. The loop reads the camera five times a second while a
+    // match is live, and the HUD shows what it sees even when it sees nothing.
+    // The shot path borrows a lock only if it is younger than 0.3 s and the
+    // crosshair still sits inside the same instance.
+    @Published var lockText: String = ""
+    @Published var lockIsEnemy = false
+    @Published var scopeImage: UIImage?
+    private var lockTimer: Timer?
+    private let lockQueue = DispatchQueue(label: "arlasertag.reid.lock", qos: .userInitiated)
+    private var lockBusy = false
+    private var highResBusy = false
+    private var lockSamples: [LockSample] = []
+    private var lastLockSample: LockSample?
+    private var lastScopeAt = Date.distantPast
+    // The format the session started with, so turning high-res off returns to
+    // it instead of guessing.
+    private var baseVideoFormat: ARVideoFormat?
+
     // The body scan taps every frame while it is open; nil the rest of the time.
     var onFrame: ((ARFrame) -> Void)?
 
@@ -78,7 +96,32 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
                 if toast != nil { self?.audio.tag() }
             }
             .store(in: &cancellables)
+        game.$phase
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.syncLockLoop()
+            }
+            .store(in: &cancellables)
+        game.$useLockOn
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.syncLockLoop()
+            }
+            .store(in: &cancellables)
         audio.start()
+        applyHighResolutionSetting()
+    }
+
+    // The loop runs only during a live match with both switches on. Phase and
+    // toggle changes both land here, so turning lock-on off mid-round clears
+    // the HUD instead of leaving a stale name behind.
+    private func syncLockLoop() {
+        guard let game else { return }
+        if game.phase == .playing, game.useReID, game.useLockOn {
+            startLockLoop()
+        } else {
+            stopLockLoop()
+        }
     }
 
     func makeView() -> ARSCNView {
@@ -109,8 +152,39 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
         view.session.run(config, options: [.resetTracking, .removeExistingAnchors])
 
         lastConfiguration = config
+        baseVideoFormat = config.videoFormat
         sceneView = view
+        if game?.highResCapture == true {
+            applyHighResolutionSetting()
+        }
         return view
+    }
+
+    // E7. `captureHighResolutionFrame` only delivers when the running video
+    // format supports it. The recommended format is the one the system
+    // guarantees; on a device without one the setting stays off and the lobby
+    // toggle does nothing worse than a log line.
+    func applyHighResolutionSetting() {
+        guard #available(iOS 16.0, *),
+              let sceneView, let game, var config = lastConfiguration else { return }
+        let current = config.videoFormat
+        if game.highResCapture {
+            guard let high = ARWorldTrackingConfiguration.recommendedVideoFormatForHighResolutionFrameCapturing else {
+                Diag.log("highres format=none")
+                return
+            }
+            guard !(current as AnyObject).isEqual(high) else { return }
+            config.videoFormat = high
+            lastConfiguration = config
+            sceneView.session.run(config, options: [])
+            Diag.log("highres format on")
+        } else {
+            guard let baseVideoFormat, !(current as AnyObject).isEqual(baseVideoFormat) else { return }
+            config.videoFormat = baseVideoFormat
+            lastConfiguration = config
+            sceneView.session.run(config, options: [])
+            Diag.log("highres format off")
+        }
     }
 
     func stop() {
@@ -434,19 +508,135 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
         }
     }
 
-    // Phase C shot: the camera decides who is under the crosshair. The frame
-    // is grabbed on the main thread, Vision runs on its own serial queue, and
-    // the verdict returns to the main thread before any UI or match state is
-    // touched. Exactly one player can be reported.
+    // MARK: - re-ID shot and lock-on
+
+    // E8: one sample every 200 ms from the camera, aggregated over the last
+    // five reads. A lock needs three accepted reads of the same player with
+    // the aim pixel inside the instance, so a single lucky frame cannot move
+    // a hit and a moving bystander cannot inherit someone else's name.
+    private struct LockSample {
+        let id: String?
+        let accepted: Bool
+        let aimInside: Bool
+        let at: Date
+        let distance: Float
+        let confidence: Float
+        let px: CGFloat
+        let instanceID: String
+        let instanceBox: CGRect
+        let matchDistance: Float
+    }
+
+    // The single crosshair -> image pixel mapping. Centre of the view is the
+    // crosshair; the test bench passes its own point through the same maths.
+    func aimPixel(frame: ARFrame, aimed: Bool) -> CGPoint {
+        let size = CGSize(
+            width: CVPixelBufferGetWidth(frame.capturedImage),
+            height: CVPixelBufferGetHeight(frame.capturedImage)
+        )
+        let view = sceneView?.bounds.size ?? CGSize(width: size.height, height: size.width)
+        let point = CGPoint(x: view.width * 0.5, y: view.height * 0.5)
+        return PersonReID.aimPixel(viewSize: view, imageSize: size, viewPoint: point)
+    }
+
+    func aimPixel(frame: ARFrame, viewPoint: CGPoint) -> CGPoint {
+        let size = CGSize(
+            width: CVPixelBufferGetWidth(frame.capturedImage),
+            height: CVPixelBufferGetHeight(frame.capturedImage)
+        )
+        let view = sceneView?.bounds.size ?? CGSize(width: size.height, height: size.width)
+        return PersonReID.aimPixel(viewSize: view, imageSize: size, viewPoint: viewPoint)
+    }
+
+    private func name(for id: String) -> String {
+        game?.roster.first(where: { $0.id == id })?.name ?? "?"
+    }
+
     private func fireReIDShot() {
+        guard let game else { return }
+        if let frame = sceneView?.session.currentFrame {
+            let p = aimPixel(frame: frame, aimed: game.aiming)
+            Diag.log(String(format: "shot aim px=%.0f,%.0f", p.x, p.y))
+        }
+        let gallery = ReIDGallery.shared.snapshot().filter { $0.key != game.myID }
+        guard !gallery.isEmpty else {
+            Diag.log("reid shot gallery=empty")
+            report("NOT A PLAYER · NO TAG")
+            return
+        }
+
+        if game.useLockOn, let lock = usableLock() {
+            deliverLock(lock)
+            return
+        }
+
+        if game.useLockOn {
+            // A target that changed inside the rolling window is not a lock.
+            let ids = Set(lockSamples.suffix(5).filter { $0.accepted && $0.id != nil }.compactMap { $0.id })
+            if ids.count > 1 {
+                report("UNSURE · NO TAG")
+                Diag.log("shot lock-on result=unsure target=mixed est=0")
+                return
+            }
+        }
+
+        fireImmediateReID()
+    }
+
+    // A lock is usable only while it is younger than 0.3 s and the crosshair
+    // still sits inside the same instance. Otherwise the shot pays for one
+    // fresh E2-E5 pass and must pass the gates itself.
+    private func usableLock() -> LockSample? {
+        guard let sample = lastLockSample,
+              sample.accepted, sample.aimInside,
+              Date().timeIntervalSince(sample.at) < 0.3,
+              let frame = sceneView?.session.currentFrame else { return nil }
+        let aim = aimPixel(frame: frame, aimed: true)
+        let tolerance = max(2, sample.instanceBox.height * PersonReID.aimToleranceFraction)
+        let box = sample.instanceBox.insetBy(dx: -tolerance, dy: -tolerance)
+        return box.contains(aim) ? sample : nil
+    }
+
+    private func deliverLock(_ lock: LockSample) {
+        guard let game, let id = lock.id,
+              let entry = game.roster.first(where: { $0.id == id }) else {
+            report("UNSURE · NO TAG")
+            return
+        }
+        if entry.team == game.myTeam {
+            report("SAME TEAM · \(entry.name.uppercased())")
+            Diag.log(String(format: "shot lock-on result=team target=%@ est=%.1f", entry.name, lock.distance))
+            return
+        }
+        report(String(
+            format: "HIT %@ · ~%.1f m · d=%.2f",
+            entry.name.uppercased(),
+            lock.distance,
+            lock.matchDistance
+        ))
+        if let frame = sceneView?.session.currentFrame {
+            let m = frame.camera.transform
+            tracer(to: position(m) + forward(m) * max(1, min(lock.distance, 40)))
+        }
+        game.localHit(
+            targetID: id,
+            distance: Double(lock.distance),
+            confidence: lock.confidence,
+            estimatedDistance: Double(lock.distance)
+        )
+        Diag.log(String(
+            format: "shot lock-on result=hit target=%@ est=%.1f conf=%.2f",
+            entry.name, lock.distance, lock.confidence
+        ))
+    }
+
+    private func fireImmediateReID() {
         guard let game, let frame = sceneView?.session.currentFrame else {
             report("NO AR FRAME")
             return
         }
-
         let enrolled = Array(ReIDGallery.shared.snapshot().values).filter { $0.id != game.myID }
         guard !enrolled.isEmpty else {
-            Diag.log("reid shot gallery=empty")
             report("NOT A PLAYER · NO TAG")
             return
         }
@@ -454,98 +644,358 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
         let buffer = frame.capturedImage
         let orientation = PersonReID.visionOrientation(for: interfaceOrientation())
         let fy = frame.camera.intrinsics[1][1]
+        let aim = aimPixel(frame: frame, aimed: game.aiming)
+        let depth: Float? = frame.sceneDepth.map { centerDepth($0.depthMap) }
         let transform = frame.camera.transform
         let origin = position(transform)
         let direction = forward(transform)
-        let lidar: Float? = frame.sceneDepth.map { centerDepth($0.depthMap) }
-        let aim = CGPoint(x: 0.5, y: 0.5)
+        let calibration = ReIDCalibrationStore.shared.current
+        let started = CACurrentMediaTime()
 
-        reidShotQueue.async { [weak self] in
-            let started = CACurrentMediaTime()
-            guard let cand = PersonReID.personCandidate(
-                pixelBuffer: buffer,
-                orientation: orientation,
-                aim: aim
-            ) else {
-                DispatchQueue.main.async {
-                    self?.report("NO PERSON · NO TAG")
-                }
+        processShot(buffer, orientation: orientation, fy: fy, aim: aim,
+                    enrolled: enrolled, calibration: calibration) { [weak self] reading in
+            guard let self, let game = self.game, game.phase == .playing, game.alive else { return }
+            guard let reading else {
+                self.report("UNSURE · NO TAG")
+                Diag.log("shot lock-on result=embed target=none est=0")
                 return
             }
-
-            let result = PersonReID.match(
-                crop: cand.image,
-                enrolled: enrolled,
-                maxDistance: 0.45,
-                margin: 0.04
-            )
-            let elapsed = (CACurrentMediaTime() - started) * 1000
-
-            DispatchQueue.main.async {
-                guard let self, let game = self.game, game.phase == .playing, game.alive else { return }
-
-                let bestName = result?.bestID
-                    .flatMap { id in game.roster.first(where: { $0.id == id })?.name } ?? "—"
-                let bestDistance = result?.bestDistance ?? .greatestFiniteMagnitude
-                let px = Float(cand.imageBox.height)
-                Diag.log(String(
-                    format: "reid shot best=%@ d=%.3f px=%.0f ms=%d",
-                    bestName,
-                    bestDistance.isFinite ? bestDistance : 9.99,
-                    px,
-                    Int(elapsed)
-                ))
-
-                guard let result, result.accepted, let id = result.bestID,
-                      let entry = game.roster.first(where: { $0.id == id }) else {
-                    self.report("UNKNOWN PERSON · NO TAG")
-                    return
+            if game.highResCapture, reading.framePixelHeight > 0, reading.framePixelHeight < 160 {
+                self.requestHighResolutionFrame { [weak self] high in
+                    guard let self else { return }
+                    guard let high else {
+                        self.finishShot(reading, origin: origin, direction: direction, depth: depth, started: started)
+                        return
+                    }
+                    let fy2 = high.camera.intrinsics[1][1]
+                    let depth2: Float? = high.sceneDepth.map { self.centerDepth($0.depthMap) } ?? depth
+                    self.processShot(high.capturedImage, orientation: orientation, fy: fy2, aim: aim,
+                                     enrolled: enrolled, calibration: calibration) { second in
+                        self.finishShot(second ?? reading, origin: origin, direction: direction, depth: depth2, started: started)
+                    }
                 }
-
-                let height = game.bodyProfile(for: id).height
-                let distance = self.reidDistance(
-                    pixelHeight: px,
-                    enrolledHeight: height,
-                    fy: fy,
-                    lidar: lidar
-                )
-
-                if entry.team == game.myTeam {
-                    self.report("SAME TEAM · \(entry.name.uppercased())")
-                    Diag.log(String(
-                        format: "reid shot same-team name=%@ d=%.3f px=%.0f",
-                        entry.name, result.bestDistance, px
-                    ))
-                    return
-                }
-
-                self.report(String(
-                    format: "HIT %@ · ~%.1f m · d=%.2f",
-                    entry.name.uppercased(),
-                    distance,
-                    result.bestDistance
-                ))
-                self.tracer(to: origin + direction * max(1, min(distance, 40)))
-                game.localHit(targetID: id, distance: Double(distance))
+            } else {
+                self.finishShot(reading, origin: origin, direction: direction, depth: depth, started: started)
             }
         }
     }
 
-    // LiDAR under five metres is measured; past that the person's enrolled
-    // height and their apparent pixel height carry the estimate. Clamped to
-    // the match's own range so a bad read cannot invent a 200 m tag.
-    private func reidDistance(
-        pixelHeight: Float,
-        enrolledHeight: Float,
+    private func processShot(
+        _ buffer: CVPixelBuffer,
+        orientation: CGImagePropertyOrientation,
         fy: Float,
+        aim: CGPoint,
+        enrolled: [PersonReID.Enrolled],
+        calibration: ReIDCalibration,
+        completion: @escaping (PersonReID.Reading?) -> Void
+    ) {
+        reidShotQueue.async {
+            guard let upright = PersonReID.uprightImage(buffer, orientation: orientation) else {
+                DispatchQueue.main.async { completion(nil) }
+                return
+            }
+            let reading = PersonReID.read(
+                upright: upright,
+                aim: aim,
+                enrolled: enrolled,
+                calibration: calibration,
+                fy: fy
+            )
+            DispatchQueue.main.async { completion(reading) }
+        }
+    }
+
+    private func finishShot(
+        _ reading: PersonReID.Reading,
+        origin: SIMD3<Float>,
+        direction: SIMD3<Float>,
+        depth: Float?,
+        started: CFTimeInterval
+    ) {
+        guard let game, game.phase == .playing, game.alive else { return }
+        let elapsed = (CACurrentMediaTime() - started) * 1000
+        Diag.log(String(
+            format: "reid gate reason=%@ px=%.0f ms=%d",
+            reading.reason, reading.pixelHeight, Int(elapsed)
+        ))
+        if let best = reading.best {
+            Diag.log(String(
+                format: "reid match %@ w=%.3f t=%.3f c=%.3f pass=%@ bucket=%@",
+                name(for: best.id), best.whole, best.torso, best.colour,
+                best.passes ? "true" : "false", reading.bucket.rawValue
+            ))
+        }
+
+        guard reading.accepted,
+              let best = reading.best,
+              let entry = game.roster.first(where: { $0.id == best.id }) else {
+            report(reidHUD(reading))
+            Diag.log(String(format: "shot lock-on result=%@ target=none est=0", reading.reason))
+            tracer(to: origin + direction * 40)
+            return
+        }
+
+        let distance = shotDistance(reading, playerID: entry.id, lidar: depth)
+        if entry.team == game.myTeam {
+            report("SAME TEAM · \(entry.name.uppercased())")
+            Diag.log(String(format: "shot lock-on result=team target=%@ est=%.1f", entry.name, distance))
+            return
+        }
+
+        report(String(
+            format: "HIT %@ · ~%.1f m · d=%.2f",
+            entry.name.uppercased(),
+            distance,
+            best.whole
+        ))
+        tracer(to: origin + direction * max(1, min(distance, 40)))
+        game.localHit(
+            targetID: entry.id,
+            distance: Double(distance),
+            confidence: reading.confidence,
+            estimatedDistance: Double(distance)
+        )
+        Diag.log(String(
+            format: "shot lock-on result=hit target=%@ est=%.1f conf=%.2f",
+            entry.name, distance, reading.confidence
+        ))
+    }
+
+    private func reidHUD(_ reading: PersonReID.Reading) -> String {
+        switch reading.reason {
+        case "no person": return "NO PERSON · NO TAG"
+        case "between": return "MISS"
+        case "small", "aspect", "pose": return "NOT A PERSON · NO TAG"
+        case "low res": return "LOW RES · NO TAG"
+        case "not player": return "NOT A PLAYER · NO TAG"
+        default: return "UNSURE · NO TAG"
+        }
+    }
+
+    private func shotDistance(
+        _ reading: PersonReID.Reading,
+        playerID: String,
         lidar: Float?
     ) -> Float {
         if let lidar, lidar > 0.3, lidar < 5 {
-            return max(1, min(80, lidar))
+            return max(1, min(100, lidar))
         }
-        let px = max(1, pixelHeight)
-        let metres = enrolledHeight * fy / px
-        return max(1, min(80, metres))
+        let height = game?.bodyProfile(for: playerID).height ?? 1.70
+        let metres = PersonReID.metres(reading: reading, enrolledHeight: height)
+        return metres > 0 ? metres : 1
+    }
+
+    // MARK: - lock loop
+
+    private func startLockLoop() {
+        guard lockTimer == nil else { return }
+        if lockText.isEmpty { lockText = "NO PERSON" }
+        let timer = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
+            self?.lockPass()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        lockTimer = timer
+    }
+
+    private func stopLockLoop() {
+        lockTimer?.invalidate()
+        lockTimer = nil
+        lockBusy = false
+        highResBusy = false
+        lockSamples.removeAll()
+        lastLockSample = nil
+        if !lockText.isEmpty { lockText = "" }
+        lockIsEnemy = false
+        scopeImage = nil
+    }
+
+    private func lockPass() {
+        guard let game, game.phase == .playing,
+              game.useReID, game.useLockOn,
+              !lockBusy else { return }
+        guard let frame = sceneView?.session.currentFrame else { return }
+        let enrolled = Array(ReIDGallery.shared.snapshot().values).filter { $0.id != game.myID }
+        guard !enrolled.isEmpty else { return }
+
+        let buffer = frame.capturedImage
+        let orientation = PersonReID.visionOrientation(for: interfaceOrientation())
+        let fy = frame.camera.intrinsics[1][1]
+        let aim = aimPixel(frame: frame, aimed: game.aiming)
+        let depth: Float? = frame.sceneDepth.map { centerDepth($0.depthMap) }
+        let calibration = ReIDCalibrationStore.shared.current
+        let wantScope = game.showScope && game.aiming
+
+        lockBusy = true
+        lockQueue.async { [weak self] in
+            guard let self else { return }
+            guard let upright = PersonReID.uprightImage(buffer, orientation: orientation) else {
+                DispatchQueue.main.async { self.lockBusy = false }
+                return
+            }
+            let reading = PersonReID.read(
+                upright: upright,
+                aim: aim,
+                enrolled: enrolled,
+                calibration: calibration,
+                fy: fy
+            )
+            var scope: UIImage?
+            if wantScope, Date().timeIntervalSince(self.lastScopeAt) > 0.25 {
+                self.lastScopeAt = Date()
+                scope = PersonReID.scopeImage(upright, aim: aim)
+            }
+            DispatchQueue.main.async {
+                self.lockBusy = false
+                self.applyLock(
+                    reading,
+                    depth: depth,
+                    aim: aim,
+                    enrolled: enrolled,
+                    calibration: calibration,
+                    orientation: orientation,
+                    scope: scope,
+                    allowBoost: true
+                )
+            }
+        }
+    }
+
+    private func applyLock(
+        _ reading: PersonReID.Reading,
+        depth: Float?,
+        aim: CGPoint,
+        enrolled: [PersonReID.Enrolled],
+        calibration: ReIDCalibration,
+        orientation: CGImagePropertyOrientation,
+        scope: UIImage?,
+        allowBoost: Bool
+    ) {
+        guard let game, game.phase == .playing, game.useLockOn else { return }
+        if let scope { scopeImage = scope }
+
+        if allowBoost, game.highResCapture,
+           reading.framePixelHeight > 0, reading.framePixelHeight < 160,
+           !highResBusy {
+            highResBusy = true
+            requestHighResolutionFrame { [weak self] frame in
+                guard let self else { return }
+                guard let frame else {
+                    self.highResBusy = false
+                    return
+                }
+                let buffer = frame.capturedImage
+                let fy = frame.camera.intrinsics[1][1]
+                let depth2: Float? = frame.sceneDepth.map { self.centerDepth($0.depthMap) } ?? depth
+                self.lockQueue.async {
+                    guard let upright = PersonReID.uprightImage(buffer, orientation: orientation) else {
+                        DispatchQueue.main.async { self.highResBusy = false }
+                        return
+                    }
+                    let second = PersonReID.read(
+                        upright: upright,
+                        aim: aim,
+                        enrolled: enrolled,
+                        calibration: calibration,
+                        fy: fy
+                    )
+                    DispatchQueue.main.async {
+                        self.highResBusy = false
+                        self.applyLock(
+                            second,
+                            depth: depth2,
+                            aim: aim,
+                            enrolled: enrolled,
+                            calibration: calibration,
+                            orientation: orientation,
+                            scope: nil,
+                            allowBoost: false
+                        )
+                    }
+                }
+            }
+            return
+        }
+
+        let distance = reading.accepted
+            ? shotDistance(reading, playerID: reading.best?.id ?? "", lidar: depth)
+            : 0
+        let sample = LockSample(
+            id: reading.accepted ? reading.best?.id : nil,
+            accepted: reading.accepted,
+            aimInside: reading.aimInside,
+            at: Date(),
+            distance: distance,
+            confidence: reading.confidence,
+            px: reading.pixelHeight,
+            instanceID: reading.instanceID,
+            instanceBox: reading.instanceBox,
+            matchDistance: reading.best?.whole ?? 0
+        )
+        lockSamples.append(sample)
+        if lockSamples.count > 5 {
+            lockSamples.removeFirst(lockSamples.count - 5)
+        }
+
+        let accepted = lockSamples.filter { $0.accepted && $0.aimInside && $0.id != nil }
+        let counts = Dictionary(grouping: accepted.compactMap { $0.id }, by: { $0 })
+            .mapValues { $0.count }
+
+        if let top = counts.max(by: { $0.value < $1.value }),
+           top.value >= 3,
+           let newest = accepted.last(where: { $0.id == top.key }),
+           let entry = game.roster.first(where: { $0.id == top.key }) {
+            let votes = top.value
+            let teamText = entry.team == game.myTeam
+                ? "TEAM"
+                : String(format: "ENEMY ~%.0f m", newest.distance)
+            let text = "LOCK \(entry.name.uppercased()) · \(teamText)"
+            if text != lockText {
+                lockText = text
+                Diag.log(String(
+                    format: "lock %@ votes=%d/5 px=%.0f",
+                    entry.name, votes, reading.pixelHeight
+                ))
+            }
+            lockIsEnemy = entry.team != game.myTeam
+            lastLockSample = newest
+        } else {
+            lastLockSample = nil
+            lockIsEnemy = false
+            let text: String
+            if !accepted.isEmpty {
+                text = "UNSURE"
+            } else {
+                switch reading.reason {
+                case "no person", "between":
+                    text = "NO PERSON"
+                case "small", "aspect", "pose":
+                    text = "NOT A PERSON"
+                case "not player":
+                    text = "NOT A PLAYER"
+                case "low res":
+                    text = "LOW RES"
+                default:
+                    text = "UNSURE"
+                }
+            }
+            if text != lockText {
+                lockText = text
+                Diag.log(String(format: "lock %@ votes=0/5 px=%.0f", text, reading.pixelHeight))
+            }
+        }
+    }
+
+    private func requestHighResolutionFrame(_ completion: @escaping (ARFrame?) -> Void) {
+        guard let session = sceneView?.session else {
+            completion(nil)
+            return
+        }
+        session.captureHighResolutionFrame { frame, error in
+            if let error {
+                Diag.log("highres fail \(error.localizedDescription)")
+            }
+            completion(frame)
+        }
     }
 
     private func recoil() {
