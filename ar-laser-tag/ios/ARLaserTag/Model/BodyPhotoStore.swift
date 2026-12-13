@@ -1,19 +1,23 @@
 import Foundation
 import UIKit
 
-// Real photographs of a player, captured during the body scan: front, back and
-// face. Written as JPEGs under Documents/arlasertag/bodies, named by the stable
-// player id, so a scan is remembered across relaunches — not a fake scan, not
-// just four numbers.
+// Real photographs of a player, captured during enrolment: one to three front
+// views, one to three back views and one face. Written as JPEGs under
+// Documents/arlasertag/bodies, named by the stable player id, so an enrolment
+// is remembered across relaunches — and the re-ID matcher has a gallery.
 enum BodyPhotoKind: String, CaseIterable {
     case front
+    case front2
+    case front3
     case back
+    case back2
+    case back3
     case face
 
     var label: String {
         switch self {
-        case .front: return "FRONT"
-        case .back: return "BACK"
+        case .front, .front2, .front3: return "FRONT"
+        case .back, .back2, .back3: return "BACK"
         case .face: return "FACE"
         }
     }
@@ -46,9 +50,10 @@ enum BodyPhotoStore {
         "\(id)-\(kind.rawValue)" as NSString
     }
 
-    // Downscale before writing: the lobby shows thumbnails, and the wire copy
-    // is smaller still. A 640 px JPEG is tens of KB, not a camera frame.
-    static func jpegData(_ image: UIImage, maxSide: CGFloat = 640, quality: CGFloat = 0.6) -> Data? {
+    // Downscale before writing: the lobby shows thumbnails, the wire copy is
+    // smaller still, and the enrolment screen only keeps one copy per shot in
+    // memory. A 640 px JPEG is tens of KB, not a camera frame.
+    static func downscaled(_ image: UIImage, maxSide: CGFloat = 640) -> UIImage? {
         let longest = max(image.size.width, image.size.height)
         guard longest > 0 else { return nil }
         let scale = min(1, maxSide / longest)
@@ -59,10 +64,13 @@ enum BodyPhotoStore {
         let format = UIGraphicsImageRendererFormat.default()
         format.scale = 1
         format.opaque = true
-        let resized = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+        return UIGraphicsImageRenderer(size: size, format: format).image { _ in
             image.draw(in: CGRect(origin: .zero, size: size))
         }
-        return resized.jpegData(compressionQuality: quality)
+    }
+
+    static func jpegData(_ image: UIImage, maxSide: CGFloat = 640, quality: CGFloat = 0.6) -> Data? {
+        downscaled(image, maxSide: maxSide)?.jpegData(compressionQuality: quality)
     }
 
     static func save(data: Data, kind: BodyPhotoKind, for id: String) {

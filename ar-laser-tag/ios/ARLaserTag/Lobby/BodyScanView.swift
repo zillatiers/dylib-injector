@@ -1,13 +1,14 @@
 import SwiftUI
 import Foundation
 
-// Camera-visible setup screen. The AR view sits behind this whole stack, so the
-// live feed is never covered — only a thin scrim at the edges, the body guide
-// while framing the torso, and the controls.
+// Camera-visible enrolment screen. The AR view sits behind this whole stack, so
+// the live feed is never covered — only a thin scrim at the edges, the outline
+// while framing, and the controls.
 //
-// The old screen walked the player through three photographs and a Vision
-// analysis. This one asks for a height, then takes one torso frame for the
-// clothing colour. Nothing here can fail on an empty mask or a black snapshot.
+// Three views, one button: FRONT, BACK, FACE. Up to three of each body view at
+// different distances, one face close-up. No countdown, no turning gate. The
+// photographs are the point; the height slider is only there to estimate shot
+// distance later.
 struct BodyScanOverlay: View {
     @EnvironmentObject var game: GameModel
     @ObservedObject var ar: ARController
@@ -20,14 +21,14 @@ struct BodyScanOverlay: View {
 
     private var guideColor: Color {
         switch scanner.stage {
-        case .colour:
-            return Theme.accent
-        case .setup:
-            return Color.white.opacity(0.30)
+        case .front, .back:
+            return scanner.busy ? Theme.warn : Theme.accent
+        case .face:
+            return scanner.busy ? Theme.warn : Theme.accent
         case .result:
-            return scanner.sample != nil ? Theme.accent : Theme.warn
+            return scanner.hasEveryView ? Theme.accent : Theme.warn
         case .idle:
-            return Color.white.opacity(0.55)
+            return Color.white.opacity(0.45)
         }
     }
 
@@ -36,13 +37,23 @@ struct BodyScanOverlay: View {
             ZStack {
                 scrim
 
-                if scanner.stage == .colour {
+                if scanner.stage == .front || scanner.stage == .back {
                     BodySilhouetteGuide(color: guideColor)
                         .frame(
                             width: min(geo.size.width * 0.40, 330),
                             height: min(geo.size.height * 0.64, 620)
                         )
                         .position(x: geo.size.width / 2, y: geo.size.height * 0.46)
+                        .allowsHitTesting(false)
+                }
+
+                if scanner.stage == .face {
+                    FaceOvalGuide(color: guideColor)
+                        .frame(
+                            width: min(geo.size.width * 0.26, 260),
+                            height: min(geo.size.height * 0.44, 340)
+                        )
+                        .position(x: geo.size.width / 2, y: geo.size.height * 0.42)
                         .allowsHitTesting(false)
                 }
 
@@ -105,7 +116,7 @@ struct BodyScanOverlay: View {
             .buttonStyle(.plain)
 
             VStack(alignment: .leading, spacing: 3) {
-                Text(isSelf ? "SETUP FOR YOURSELF" : "SETUP FOR")
+                Text(isSelf ? "ENROL YOURSELF" : "ENROL FOR")
                     .font(.system(size: 11, weight: .heavy))
                     .tracking(2.2)
                     .foregroundColor(Theme.dim)
@@ -113,7 +124,7 @@ struct BodyScanOverlay: View {
                     .font(.system(size: 28, weight: .black, design: .rounded))
                     .foregroundColor(Theme.text)
                     .lineLimit(1)
-                Text("set height, then capture the torso colour")
+                Text("front, back, face — one of each")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundColor(Theme.dim)
             }
@@ -148,18 +159,18 @@ struct BodyScanOverlay: View {
     private var stageDot: Color {
         switch scanner.stage {
         case .idle: return Theme.dim
-        case .setup: return Theme.warn
-        case .colour: return scanner.busy ? Theme.warn : Theme.accent
-        case .result: return scanner.sample != nil ? Theme.accent : Theme.warn
+        case .front, .back, .face: return scanner.busy ? Theme.warn : Theme.accent
+        case .result: return scanner.hasEveryView ? Theme.accent : Theme.warn
         }
     }
 
     private var stageLabel: String {
         switch scanner.stage {
         case .idle: return "READY"
-        case .setup: return "HEIGHT"
-        case .colour: return scanner.busy ? "READING COLOUR" : "FRAME TORSO"
-        case .result: return scanner.sample != nil ? "READY TO SAVE" : "NO CAPTURE"
+        case .front: return scanner.busy ? "CAPTURING" : "FRONT"
+        case .back: return scanner.busy ? "CAPTURING" : "BACK"
+        case .face: return scanner.busy ? "CAPTURING" : "FACE"
+        case .result: return scanner.hasEveryView ? "REVIEW" : "MISSING A VIEW"
         }
     }
 
@@ -168,23 +179,26 @@ struct BodyScanOverlay: View {
         VStack(spacing: 12) {
             switch scanner.stage {
             case .idle:
-                Text("Set \(target.name.uppercased()) up in about ten seconds: pick a height, capture one torso frame.")
-                    .font(.system(size: 15, weight: .heavy))
-                    .tracking(0.4)
-                    .foregroundColor(Theme.text)
-                    .multilineTextAlignment(.center)
-
-            case .setup:
-                Text("HEIGHT")
+                Text("THREE PASSES: FRONT, BACK, FACE")
                     .font(.system(size: 11, weight: .heavy))
                     .tracking(2.4)
                     .foregroundColor(Theme.dim)
 
+                Text("Front and back framed head to feet. Face as a close-up. At least one of each; up to three front and back at different distances.")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(Theme.text)
+                    .multilineTextAlignment(.center)
+
+                Text("HEIGHT")
+                    .font(.system(size: 10, weight: .heavy))
+                    .tracking(1.8)
+                    .foregroundColor(Theme.dim.opacity(0.9))
+
                 Text(String(format: "%.2f m", scanner.height))
-                    .font(.system(size: 40, weight: .black, design: .rounded))
+                    .font(.system(size: 34, weight: .black, design: .rounded))
                     .foregroundColor(Theme.text)
                 Text(imperial(scanner.height))
-                    .font(.system(size: 15, weight: .bold, design: .rounded))
+                    .font(.system(size: 13, weight: .bold, design: .rounded))
                     .foregroundColor(Theme.dim)
 
                 Slider(
@@ -198,78 +212,73 @@ struct BodyScanOverlay: View {
                 .tint(Theme.accent)
                 .frame(maxWidth: 460)
 
-                HStack(spacing: 10) {
-                    heightNudge(-0.01)
-                    Text("shoulders \(BodyProfile.derived(height: scanner.height).summary)")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(Theme.text.opacity(0.85))
-                    heightNudge(0.01)
-                }
-
-                Text("SIZE ESTIMATED FROM HEIGHT")
+                Text("USED ONLY TO ESTIMATE SHOT DISTANCE")
                     .font(.system(size: 9, weight: .heavy))
                     .tracking(1.8)
                     .foregroundColor(Theme.dim.opacity(0.85))
 
-            case .colour:
-                Text(scanner.message.isEmpty
-                     ? "FRAME THE TORSO INSIDE THE OUTLINE"
-                     : scanner.message)
+            case .front:
+                Text("FRONT — WHOLE BODY")
                     .font(.system(size: 16, weight: .heavy))
                     .tracking(0.6)
                     .foregroundColor(Theme.text)
+                Text(scanner.message.isEmpty
+                     ? "Frame head to feet inside the outline, then tap CAPTURE. Step closer or to the side for another shot."
+                     : scanner.message)
+                    .font(.system(size: 12))
+                    .foregroundColor(Theme.dim)
                     .multilineTextAlignment(.center)
-                    .frame(maxWidth: .infinity)
+                shotStrip(scanner.fronts, prefix: "F")
+                countLine("FRONT", scanner.fronts.count)
 
-                Text("CAPTURE reads the shirt colour from one live frame. No body scan, no segmentation.")
-                    .font(.system(size: 11))
+            case .back:
+                Text("BACK — WHOLE BODY")
+                    .font(.system(size: 16, weight: .heavy))
+                    .tracking(0.6)
+                    .foregroundColor(Theme.text)
+                Text(scanner.message.isEmpty
+                     ? "Turn the player around, keep head to feet in the outline, then tap CAPTURE. Another angle helps."
+                     : scanner.message)
+                    .font(.system(size: 12))
+                    .foregroundColor(Theme.dim)
+                    .multilineTextAlignment(.center)
+                shotStrip(scanner.backs, prefix: "B")
+                countLine("BACK", scanner.backs.count)
+
+            case .face:
+                Text("FACE — CLOSE-UP")
+                    .font(.system(size: 16, weight: .heavy))
+                    .tracking(0.6)
+                    .foregroundColor(Theme.text)
+                Text(scanner.message.isEmpty
+                     ? "Fill the oval with the face, no hat brim over the eyes, then tap CAPTURE. One shot is enough."
+                     : scanner.message)
+                    .font(.system(size: 12))
                     .foregroundColor(Theme.dim)
                     .multilineTextAlignment(.center)
 
-                Text("BACK COLOUR ASSUMED SAME")
+            case .result:
+                Text("ENROLMENT READY")
+                    .font(.system(size: 11, weight: .heavy))
+                    .tracking(2.4)
+                    .foregroundColor(Theme.dim)
+                Text("\(Int((scanner.height * 100).rounded())) cm")
+                    .font(.system(size: 36, weight: .black, design: .rounded))
+                    .foregroundColor(Theme.text)
+                Text("front \(scanner.fronts.count) · back \(scanner.backs.count) · face \(scanner.face == nil ? 0 : 1)")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(Theme.dim)
+
+                HStack(spacing: 10) {
+                    if let front = scanner.fronts.first { thumb(front, "FRONT") }
+                    if let back = scanner.backs.first { thumb(back, "BACK") }
+                    if let face = scanner.face { thumb(face, "FACE") }
+                }
+
+                Text("PHOTOS STAY ON BOTH iPADS AND FEED THE MATCHER")
                     .font(.system(size: 9, weight: .heavy))
                     .tracking(1.8)
                     .foregroundColor(Theme.dim.opacity(0.85))
-
-            case .result:
-                if let sample = scanner.sample {
-                    Text("SETUP COMPLETE")
-                        .font(.system(size: 11, weight: .heavy))
-                        .tracking(2.4)
-                        .foregroundColor(Theme.dim)
-                    Text("\(Int((sample.height * 100).rounded())) cm")
-                        .font(.system(size: 36, weight: .black, design: .rounded))
-                        .foregroundColor(Theme.text)
-                    Text("height · shoulders \(sample.summary)")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(Theme.dim)
-
-                    colorChip("TOP", sample.frontColor)
-
-                    Text(sample.sizeNote.uppercased())
-                        .font(.system(size: 9, weight: .heavy))
-                        .tracking(1.8)
-                        .foregroundColor(Theme.dim.opacity(0.8))
-
-                    if let photo = scanner.frontPhoto {
-                        Image(uiImage: photo)
-                            .resizable()
-                            .scaledToFill()
-                            .frame(width: 132, height: 168)
-                            .clipped()
-                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .stroke(Theme.stroke, lineWidth: 1)
-                            )
-                            .padding(.top, 4)
-                    }
-                } else {
-                    Text(scanner.message.isEmpty ? "Nothing captured." : scanner.message)
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundColor(Theme.text)
-                        .multilineTextAlignment(.center)
-                }
             }
         }
         .padding(18)
@@ -283,19 +292,42 @@ struct BodyScanOverlay: View {
         .frame(maxWidth: .infinity)
     }
 
-    private func heightNudge(_ delta: Float) -> some View {
-        Button {
-            scanner.setHeight(scanner.height + delta)
-        } label: {
-            Image(systemName: delta > 0 ? "plus" : "minus")
-                .font(.system(size: 13, weight: .heavy))
-                .foregroundColor(Theme.text)
-                .frame(width: 34, height: 34)
-                .background(Color.white.opacity(0.08))
-                .clipShape(Circle())
-                .overlay(Circle().stroke(Theme.stroke, lineWidth: 1))
+    private func countLine(_ name: String, _ count: Int) -> some View {
+        Text("\(name) \(count) OF \(BodyScanController.maxBodyShots)")
+            .font(.system(size: 9, weight: .heavy))
+            .tracking(1.8)
+            .foregroundColor(count > 0 ? Theme.accent : Theme.dim)
+    }
+
+    @ViewBuilder
+    private func shotStrip(_ images: [UIImage], prefix: String) -> some View {
+        if !images.isEmpty {
+            HStack(spacing: 8) {
+                ForEach(Array(images.enumerated()), id: \.offset) { index, image in
+                    thumb(image, "\(prefix)\(index + 1)")
+                }
+            }
+            .padding(.top, 2)
         }
-        .buttonStyle(.plain)
+    }
+
+    private func thumb(_ image: UIImage, _ label: String) -> some View {
+        VStack(spacing: 4) {
+            Image(uiImage: image)
+                .resizable()
+                .scaledToFill()
+                .frame(width: 58, height: 76)
+                .clipped()
+                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .stroke(Theme.stroke, lineWidth: 1)
+                )
+            Text(label)
+                .font(.system(size: 8, weight: .heavy))
+                .tracking(1.2)
+                .foregroundColor(Theme.dim)
+        }
     }
 
     private func imperial(_ metres: Float) -> String {
@@ -303,93 +335,112 @@ struct BodyScanOverlay: View {
         return "\(total / 12)′\(total % 12)″"
     }
 
-    // One clothing swatch read off the torso frame: the actual hex beside the
-    // word, so the operator can see whether the read is sane.
-    private func colorChip(_ title: String, _ color: ClothingColor?) -> some View {
-        HStack(spacing: 8) {
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(color.flatMap { Color(hex: $0.hex) } ?? Color.white.opacity(0.14))
-                .frame(width: 22, height: 22)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .stroke(Theme.stroke, lineWidth: 1)
-                )
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title)
-                    .font(.system(size: 9, weight: .heavy))
-                    .tracking(1.4)
-                    .foregroundColor(Theme.dim)
-                Text((color?.name ?? scanner.colourName.lowercased()).uppercased())
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundColor(Theme.text)
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(Color.white.opacity(0.06))
-        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-    }
+    // MARK: controls
 
     private var controls: some View {
         HStack(spacing: 12) {
             switch scanner.stage {
             case .idle:
                 Button {
-                    scanner.begin(with: ar, game: game, target: target)
+                    scanner.startEnrolment()
                 } label: {
-                    primaryLabel("START SETUP", icon: "slider.horizontal.3")
+                    primaryLabel(scanner.fronts.isEmpty ? "START ENROLMENT" : "CONTINUE ENROLMENT", icon: "camera.fill")
                 }
                 .buttonStyle(.plain)
 
-            case .setup:
+            case .front:
                 Button {
-                    scanner.confirmHeight()
+                    scanner.capture()
                 } label: {
-                    primaryLabel("CONTINUE — CAPTURE COLOUR", icon: "arrow.right")
+                    primaryLabel(scanner.busy
+                                 ? "CAPTURING…"
+                                 : (scanner.fronts.isEmpty ? "CAPTURE FRONT" : "ADD ANOTHER FRONT"),
+                                 icon: "camera.fill")
                 }
                 .buttonStyle(.plain)
+                .disabled(scanner.busy || scanner.fronts.count >= BodyScanController.maxBodyShots)
+                .opacity(scanner.busy || scanner.fronts.count >= BodyScanController.maxBodyShots ? 0.5 : 1)
 
-            case .colour:
                 Button {
-                    scanner.captureColour()
+                    scanner.next()
                 } label: {
-                    primaryLabel(scanner.busy ? "READING…" : "CAPTURE TORSO", icon: "camera.fill")
+                    secondaryLabel("NEXT — BACK", icon: "arrow.right")
+                }
+                .buttonStyle(.plain)
+                .disabled(scanner.fronts.isEmpty || scanner.busy)
+                .opacity(scanner.fronts.isEmpty || scanner.busy ? 0.5 : 1)
+
+            case .back:
+                Button {
+                    scanner.capture()
+                } label: {
+                    primaryLabel(scanner.busy
+                                 ? "CAPTURING…"
+                                 : (scanner.backs.isEmpty ? "CAPTURE BACK" : "ADD ANOTHER BACK"),
+                                 icon: "camera.fill")
+                }
+                .buttonStyle(.plain)
+                .disabled(scanner.busy || scanner.backs.count >= BodyScanController.maxBodyShots)
+                .opacity(scanner.busy || scanner.backs.count >= BodyScanController.maxBodyShots ? 0.5 : 1)
+
+                Button {
+                    scanner.next()
+                } label: {
+                    secondaryLabel("NEXT — FACE", icon: "arrow.right")
+                }
+                .buttonStyle(.plain)
+                .disabled(scanner.backs.isEmpty || scanner.busy)
+                .opacity(scanner.backs.isEmpty || scanner.busy ? 0.5 : 1)
+
+            case .face:
+                Button {
+                    scanner.capture()
+                } label: {
+                    primaryLabel(scanner.busy ? "CAPTURING…" : "CAPTURE FACE", icon: "camera.fill")
                 }
                 .buttonStyle(.plain)
                 .disabled(scanner.busy)
                 .opacity(scanner.busy ? 0.5 : 1)
 
                 Button {
-                    scanner.begin(with: ar, game: game, target: target)
+                    scanner.next()
+                } label: {
+                    secondaryLabel("REVIEW", icon: "arrow.right")
+                }
+                .buttonStyle(.plain)
+                .disabled(scanner.face == nil || scanner.busy)
+                .opacity(scanner.face == nil || scanner.busy ? 0.5 : 1)
+
+            case .result:
+                Button {
+                    guard !saved else { return }
+                    saved = true
+                    scanner.save()
+                } label: {
+                    primaryLabel("SAVE FOR \(target.name.uppercased())", icon: "checkmark")
+                }
+                .buttonStyle(.plain)
+                .disabled(saved || !scanner.hasEveryView)
+                .opacity(saved || !scanner.hasEveryView ? 0.5 : 1)
+
+                Button {
+                    saved = false
+                    scanner.retake()
+                } label: {
+                    secondaryLabel("RETAKE ALL", icon: "arrow.clockwise")
+                }
+                .buttonStyle(.plain)
+            }
+
+            if scanner.stage != .idle {
+                Button {
+                    scanner.editHeight()
                 } label: {
                     secondaryLabel("HEIGHT", icon: "slider.horizontal.3")
                 }
                 .buttonStyle(.plain)
                 .disabled(scanner.busy)
                 .opacity(scanner.busy ? 0.5 : 1)
-
-            case .result:
-                if let sample = scanner.sample {
-                    Button {
-                        guard !saved else { return }
-                        saved = true
-                        var photos: [BodyPhotoKind: UIImage] = [:]
-                        if let image = scanner.frontPhoto { photos[.front] = image }
-                        game.saveBody(sample, for: target.id, photos: photos)
-                        game.endScan()
-                    } label: {
-                        primaryLabel("SAVE FOR \(target.name.uppercased())", icon: "checkmark")
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(saved)
-                    .opacity(saved ? 0.5 : 1)
-                }
-                Button {
-                    scanner.redoColour()
-                } label: {
-                    secondaryLabel("REDO COLOUR", icon: "arrow.clockwise")
-                }
-                .buttonStyle(.plain)
             }
 
             Button {
@@ -400,7 +451,7 @@ struct BodyScanOverlay: View {
             }
             .buttonStyle(.plain)
         }
-        .frame(maxWidth: 620)
+        .frame(maxWidth: 720)
     }
 
     // MARK: buttons
@@ -545,7 +596,37 @@ struct BodySilhouetteGuide: View {
             p.move(to: m(left, top + arm)); p.addLine(to: m(left, top)); p.addLine(to: m(left + arm, top))
             p.move(to: m(right - arm, top)); p.addLine(to: m(right, top)); p.addLine(to: m(right, top + arm))
             p.move(to: m(left, bottom - arm)); p.addLine(to: m(left, bottom)); p.addLine(to: m(left + arm, bottom))
-            p.move(to: m(right - arm, bottom)); p.addLine(to: m(right, bottom)); p.addLine(to: m(right, bottom - arm))
+            p.move(to: m(right, bottom)); p.addLine(to: m(right, bottom - arm)); p.addLine(to: m(right - arm, bottom))
         }
+    }
+}
+
+// Face close-up guide: dashed oval, brow line and centre ticks. No detection —
+// this only tells the operator where the close-up should sit.
+struct FaceOvalGuide: View {
+    var color: Color
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            let h = geo.size.height
+            ZStack {
+                Path { p in
+                    p.addEllipse(in: CGRect(x: 0.14 * w, y: 0.08 * h,
+                                            width: 0.72 * w, height: 0.84 * h))
+                }
+                .stroke(color, style: StrokeStyle(lineWidth: 2.4, lineCap: .round, dash: [9, 7]))
+                .shadow(color: color.opacity(0.45), radius: 8)
+
+                Path { p in
+                    p.move(to: CGPoint(x: 0.22 * w, y: 0.36 * h))
+                    p.addLine(to: CGPoint(x: 0.78 * w, y: 0.36 * h))
+                    p.move(to: CGPoint(x: 0.5 * w, y: 0.30 * h))
+                    p.addLine(to: CGPoint(x: 0.5 * w, y: 0.94 * h))
+                }
+                .stroke(color.opacity(0.45), style: StrokeStyle(lineWidth: 1.4, lineCap: .round))
+            }
+        }
+        .opacity(0.95)
     }
 }
