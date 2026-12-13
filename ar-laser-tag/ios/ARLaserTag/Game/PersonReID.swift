@@ -232,6 +232,50 @@ enum PersonReID {
         )
     }
 
+    // MARK: - shot candidate
+
+    // One person read for a shot: the padded crop plus the unpadded box in
+    // upright image pixels. The box height is what turns apparent size into
+    // metres, so it has to survive the crop.
+    struct PersonCandidate {
+        let image: CGImage
+        let imageBox: CGRect
+        let maskHeight: CGFloat
+    }
+
+    static func personCandidate(
+        pixelBuffer: CVPixelBuffer,
+        orientation: CGImagePropertyOrientation,
+        aim: CGPoint = CGPoint(x: 0.5, y: 0.5)
+    ) -> PersonCandidate? {
+        let ci = CIImage(cvPixelBuffer: pixelBuffer).oriented(orientation)
+        guard let upright = context.createCGImage(ci, from: ci.extent) else {
+            Diag.log("reid candidate rectify failed")
+            return nil
+        }
+        return personCandidate(cgImage: upright, aim: aim)
+    }
+
+    static func personCandidate(cgImage: CGImage, aim: CGPoint) -> PersonCandidate? {
+        guard let mask = personMask(cgImage) else { return nil }
+        guard let box = nearestComponentBox(in: mask, aim: aim) else { return nil }
+
+        let kx = CGFloat(cgImage.width) / CGFloat(mask.width)
+        let ky = CGFloat(cgImage.height) / CGFloat(mask.height)
+        let imageBox = CGRect(
+            x: CGFloat(box.minX) * kx,
+            y: CGFloat(box.minY) * ky,
+            width: CGFloat(box.width) * kx,
+            height: CGFloat(box.height) * ky
+        )
+
+        var rect = imageBox
+        rect = rect.insetBy(dx: -rect.width * padFraction, dy: -rect.height * padFraction).integral
+        rect = rect.intersection(CGRect(x: 0, y: 0, width: cgImage.width, height: cgImage.height))
+        guard rect.width >= 8, rect.height >= 8, let crop = cgImage.cropping(to: rect) else { return nil }
+        return PersonCandidate(image: crop, imageBox: imageBox, maskHeight: CGFloat(box.height))
+    }
+
     // MARK: - mask internals
 
     private struct Mask {

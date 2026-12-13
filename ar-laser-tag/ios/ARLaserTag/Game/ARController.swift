@@ -44,6 +44,9 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
     // One line per target per session: the geometry a shot is actually tested
     // against. If a game still feels off, the log says which body was used.
     private var loggedProfiles = Set<String>()
+    // Re-ID shots do Vision off the main thread. Serial so two fast trigger
+    // pulls cannot interleave their reports.
+    private let reidShotQueue = DispatchQueue(label: "arlasertag.reid.shot", qos: .userInitiated)
 
     // The body scan taps every frame while it is open; nil the rest of the time.
     var onFrame: ((ARFrame) -> Void)?
@@ -394,6 +397,11 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
         recoil()
         muzzleFlash()
 
+        if game.useReID {
+            fireReIDShot()
+            return
+        }
+
         switch resolveShot() {
         case .hit(let hit):
             tracer(to: hit.point)
@@ -424,6 +432,120 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
             guard let self, self.lastShotReport == text else { return }
             self.lastShotReport = ""
         }
+    }
+
+    // Phase C shot: the camera decides who is under the crosshair. The frame
+    // is grabbed on the main thread, Vision runs on its own serial queue, and
+    // the verdict returns to the main thread before any UI or match state is
+    // touched. Exactly one player can be reported.
+    private func fireReIDShot() {
+        guard let game, let frame = sceneView?.session.currentFrame else {
+            report("NO AR FRAME")
+            return
+        }
+
+        let enrolled = Array(ReIDGallery.shared.snapshot().values).filter { $0.id != game.myID }
+        guard !enrolled.isEmpty else {
+            Diag.log("reid shot gallery=empty")
+            report("NOT A PLAYER · NO TAG")
+            return
+        }
+
+        let buffer = frame.capturedImage
+        let orientation = PersonReID.visionOrientation(for: interfaceOrientation())
+        let fy = frame.camera.intrinsics[1][1]
+        let transform = frame.camera.transform
+        let origin = position(transform)
+        let direction = forward(transform)
+        let lidar: Float? = frame.sceneDepth.map { centerDepth($0.depthMap) }
+        let aim = CGPoint(x: 0.5, y: 0.5)
+
+        reidShotQueue.async { [weak self] in
+            let started = CACurrentMediaTime()
+            guard let cand = PersonReID.personCandidate(
+                pixelBuffer: buffer,
+                orientation: orientation,
+                aim: aim
+            ) else {
+                DispatchQueue.main.async {
+                    self?.report("NO PERSON · NO TAG")
+                }
+                return
+            }
+
+            let result = PersonReID.match(
+                crop: cand.image,
+                enrolled: enrolled,
+                maxDistance: 0.45,
+                margin: 0.04
+            )
+            let elapsed = (CACurrentMediaTime() - started) * 1000
+
+            DispatchQueue.main.async {
+                guard let self, let game = self.game, game.phase == .playing, game.alive else { return }
+
+                let bestName = result?.bestID
+                    .flatMap { id in game.roster.first(where: { $0.id == id })?.name } ?? "—"
+                let bestDistance = result?.bestDistance ?? .greatestFiniteMagnitude
+                let px = Float(cand.imageBox.height)
+                Diag.log(String(
+                    format: "reid shot best=%@ d=%.3f px=%.0f ms=%d",
+                    bestName,
+                    bestDistance.isFinite ? bestDistance : 9.99,
+                    px,
+                    Int(elapsed)
+                ))
+
+                guard let result, result.accepted, let id = result.bestID,
+                      let entry = game.roster.first(where: { $0.id == id }) else {
+                    self.report("UNKNOWN PERSON · NO TAG")
+                    return
+                }
+
+                let height = game.bodyProfile(for: id).height
+                let distance = self.reidDistance(
+                    pixelHeight: px,
+                    enrolledHeight: height,
+                    fy: fy,
+                    lidar: lidar
+                )
+
+                if entry.team == game.myTeam {
+                    self.report("SAME TEAM · \(entry.name.uppercased())")
+                    Diag.log(String(
+                        format: "reid shot same-team name=%@ d=%.3f px=%.0f",
+                        entry.name, result.bestDistance, px
+                    ))
+                    return
+                }
+
+                self.report(String(
+                    format: "HIT %@ · ~%.1f m · d=%.2f",
+                    entry.name.uppercased(),
+                    distance,
+                    result.bestDistance
+                ))
+                self.tracer(to: origin + direction * max(1, min(distance, 40)))
+                game.localHit(targetID: id, distance: Double(distance))
+            }
+        }
+    }
+
+    // LiDAR under five metres is measured; past that the person's enrolled
+    // height and their apparent pixel height carry the estimate. Clamped to
+    // the match's own range so a bad read cannot invent a 200 m tag.
+    private func reidDistance(
+        pixelHeight: Float,
+        enrolledHeight: Float,
+        fy: Float,
+        lidar: Float?
+    ) -> Float {
+        if let lidar, lidar > 0.3, lidar < 5 {
+            return max(1, min(80, lidar))
+        }
+        let px = max(1, pixelHeight)
+        let metres = enrolledHeight * fy / px
+        return max(1, min(80, metres))
     }
 
     private func recoil() {

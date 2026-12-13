@@ -72,6 +72,13 @@ final class GameModel: ObservableObject {
     @Published var scores: [ScoreEntry] = []
     @Published var aiming = false
 
+    // Phase C: shots resolve against the camera, not the opponent's iPad pose.
+    // The old pose path stays reachable by switching this off.
+    static let reIDKey = "reid.hits.v1"
+    @Published var useReID: Bool = UserDefaults.standard.object(forKey: GameModel.reIDKey) as? Bool ?? true {
+        didSet { UserDefaults.standard.set(useReID, forKey: GameModel.reIDKey) }
+    }
+
     // transient hud signals
     @Published var damageFlash = false
     @Published var hitMarkerCounter = 0
@@ -250,6 +257,7 @@ final class GameModel: ObservableObject {
         calibrateOpen = false
         reidTestOpen = false
         publishBody()
+        refreshReIDGallery()
         startMatchInternal()
         var msg = NetMessage(t: "start")
         msg.remaining = Self.matchSeconds
@@ -455,6 +463,7 @@ final class GameModel: ObservableObject {
                 scanTarget = nil
                 calibrateOpen = false
                 reidTestOpen = false
+                refreshReIDGallery()
                 poses = [:]
                 resetSelf()
                 remaining = m.remaining ?? Self.matchSeconds
@@ -752,6 +761,15 @@ final class GameModel: ObservableObject {
 
     func endReIDTest() {
         reidTestOpen = false
+    }
+
+    // Warm the matcher for every player in the match, including self, before
+    // the first shot. Cached entries cost nothing; new photos are embedded on
+    // the gallery's serial queue.
+    private func refreshReIDGallery() {
+        var ids = roster.map { $0.id }
+        if !ids.contains(myID) { ids.append(myID) }
+        ReIDGallery.shared.ensureBuilt(ids: ids) {}
     }
 
     // Called by the player who just tapped a name: record locally, then tell

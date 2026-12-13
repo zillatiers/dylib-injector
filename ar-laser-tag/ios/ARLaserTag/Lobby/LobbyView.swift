@@ -549,6 +549,14 @@ struct LobbyView: View {
                 .font(.system(size: 10))
                 .foregroundColor(Theme.dim)
                 .fixedSize(horizontal: false, vertical: true)
+
+            Toggle(isOn: $game.useReID) {
+                Text("Camera re-ID hits")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(Theme.text.opacity(0.9))
+            }
+            .toggleStyle(.switch)
+            .tint(Theme.accent)
         }
         .padding(.top, 2)
     }
