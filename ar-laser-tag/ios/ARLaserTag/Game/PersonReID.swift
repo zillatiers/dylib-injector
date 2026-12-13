@@ -189,7 +189,7 @@ enum PersonReID {
         var lastBox = CGRect.zero
         var lastID = ""
         var lastFramePx: CGFloat = 0
-        var lastBucket = ReIDBucket.of(minPixels)
+        var lastBucket = ReIDBucket.of(pixels: minPixels)
 
         for (roiIndex, fraction) in widths.enumerated() {
             let side = min(imageSize.width * fraction, min(imageSize.width, imageSize.height))
@@ -270,7 +270,7 @@ enum PersonReID {
             lastBox = boxImage
             lastID = "\(roiIndex)-\(chosen.label)"
             lastFramePx = boxImage.height
-            lastBucket = ReIDBucket.of(boxScaled.height)
+            lastBucket = ReIDBucket.of(pixels: boxScaled.height)
 
             let gate = gateCheck(
                 image: scaled,
@@ -958,8 +958,8 @@ enum PersonReID {
             var bestTorso = Float.greatestFiniteMagnitude
             var bestColour = Float.greatestFiniteMagnitude
             for sample in player.samples {
-                if let d = embedder.distance(whole, sample.whole) { bestWhole = min(bestWhole, d) }
-                if let d = embedder.distance(torso, sample.torso) { bestTorso = min(bestTorso, d) }
+                bestWhole = min(bestWhole, embedder.distance(whole, sample.whole))
+                bestTorso = min(bestTorso, embedder.distance(torso, sample.torso))
                 if sample.colour.count == colour.count {
                     bestColour = min(bestColour, histogramDistance(colour, sample.colour))
                 }

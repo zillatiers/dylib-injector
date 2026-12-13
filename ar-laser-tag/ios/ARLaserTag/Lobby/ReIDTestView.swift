@@ -611,7 +611,7 @@ final class ReIDTestModel: ObservableObject {
 
         let buffer = frame.capturedImage
         let orientation = PersonReID.visionOrientation(for: ar.interfaceOrientation())
-        let aim = ar.aimPixel(frame: frame)
+        let aim = ar.aimPixel(frame: frame, aimed: game.aiming)
         let fy = frame.camera.intrinsics[1][1]
         let calibration = store.current
         let minPx = CGFloat(minPixels)

@@ -64,7 +64,7 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
     private var lastScopeAt = Date.distantPast
     // The format the session started with, so turning high-res off returns to
     // it instead of guessing.
-    private var baseVideoFormat: ARVideoFormat?
+    private var baseVideoFormat: ARConfiguration.VideoFormat?
 
     // The body scan taps every frame while it is open; nil the rest of the time.
     var onFrame: ((ARFrame) -> Void)?
@@ -165,21 +165,20 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
     // guarantees; on a device without one the setting stays off and the lobby
     // toggle does nothing worse than a log line.
     func applyHighResolutionSetting() {
-        guard #available(iOS 16.0, *),
-              let sceneView, let game, var config = lastConfiguration else { return }
+        guard let sceneView, let game, var config = lastConfiguration else { return }
         let current = config.videoFormat
         if game.highResCapture {
             guard let high = ARWorldTrackingConfiguration.recommendedVideoFormatForHighResolutionFrameCapturing else {
                 Diag.log("highres format=none")
                 return
             }
-            guard !(current as AnyObject).isEqual(high) else { return }
+            guard current != high else { return }
             config.videoFormat = high
             lastConfiguration = config
             sceneView.session.run(config, options: [])
             Diag.log("highres format on")
         } else {
-            guard let baseVideoFormat, !(current as AnyObject).isEqual(baseVideoFormat) else { return }
+            guard let baseVideoFormat, current != baseVideoFormat else { return }
             config.videoFormat = baseVideoFormat
             lastConfiguration = config
             sceneView.session.run(config, options: [])
