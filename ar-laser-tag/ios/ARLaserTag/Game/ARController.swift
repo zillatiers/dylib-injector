@@ -36,6 +36,11 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
     private var cancellables = Set<AnyCancellable>()
     private var rigBuilt = false
     private var loggedPlayingFrame = false
+    // The configuration the session ran with, kept so a resume can restart the
+    // exact same world instead of guessing a new one.
+    private var lastConfiguration: ARWorldTrackingConfiguration?
+    private var suspended = false
+    private var lastRestartAt = Date.distantPast
     // One line per target per session: the geometry a shot is actually tested
     // against. If a game still feels off, the log says which body was used.
     private var loggedProfiles = Set<String>()
@@ -100,12 +105,51 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
         }
         view.session.run(config, options: [.resetTracking, .removeExistingAnchors])
 
+        lastConfiguration = config
         sceneView = view
         return view
     }
 
     func stop() {
         sceneView?.session.pause()
+    }
+
+    // MARK: - session life
+
+    // The system pauses ARKit whenever the app leaves the screen, locks, or is
+    // interrupted. The AR view keeps painting its last frame, so a dead session
+    // looks exactly like a live one until the poses stop arriving. Pause on the
+    // way out and re-run the same configuration on the way back: no
+    // .resetTracking, so the merged world and every anchor survive.
+    func suspend() {
+        guard let sceneView, !suspended else { return }
+        suspended = true
+        Diag.log("ar suspend")
+        sceneView.session.pause()
+    }
+
+    func resume() {
+        guard suspended, let sceneView, let lastConfiguration else { return }
+        suspended = false
+        Diag.log("ar resume")
+        sceneView.session.run(lastConfiguration, options: [])
+    }
+
+    // Belt and braces for the cases ARKit does not report: a stale frame means
+    // no poses, no hit tests and a gun that does nothing. Check the capture
+    // clock and restart the configuration, throttled so a genuinely broken
+    // camera cannot spin.
+    func ensureRunning() {
+        guard let sceneView, let lastConfiguration else { return }
+        let age = sceneView.session.currentFrame.map { CACurrentMediaTime() - $0.timestamp }
+        guard age == nil || age! > 0.5 else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastRestartAt) > 2.0 else { return }
+        lastRestartAt = now
+        Diag.log(String(format: "ar stale frame age=%@ restart", age.map { String(format: "%.2f", $0) } ?? "none"))
+        suspended = true
+        sceneView.session.run(lastConfiguration, options: [])
+        suspended = false
     }
 
     // A rendered frame of the live AR view, camera feed included. The body
@@ -230,6 +274,23 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
         }
     }
 
+    func session(_ session: ARSession, didFailWithError error: Error) {
+        Diag.log("ar failed \(error.localizedDescription)")
+    }
+
+    func sessionWasInterrupted(_ session: ARSession) {
+        suspended = true
+        Diag.log("ar interrupted")
+    }
+
+    func sessionInterruptionEnded(_ session: ARSession) {
+        Diag.log("ar interruption ended")
+        // ARKit wants an explicit run after the interruption; force the guard
+        // past the suspended check.
+        suspended = true
+        resume()
+    }
+
     func session(_ session: ARSession, didOutputCollaborationData data: ARSession.CollaborationData) {
         guard let game, game.connectedCount > 0 else { return }
         // ARKit emits this many times per second. Only build the archive when
@@ -315,6 +376,10 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
 
     func fire() {
         guard let game, game.phase == .playing, game.alive else { return }
+        // A paused session still answers with its last frame; a trigger pull on
+        // that frame resolves against geometry the camera can no longer see.
+        // Wake the session first, then let this shot use the fresh truth.
+        ensureRunning()
 
         let now = Date()
         let cooldown: Double = game.aiming ? 0.16 : 0.11

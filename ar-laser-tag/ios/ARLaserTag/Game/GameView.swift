@@ -177,11 +177,17 @@ struct GameView: View {
     }
 
     private var linkChip: some View {
-        HStack(spacing: 6) {
+        // Two very different failures wore the same label before: no peer at
+        // all (the Multipeer link dropped — leave and rejoin) and a connected
+        // peer whose AR session stopped producing poses (bring that iPad back
+        // to the foreground; the app now restarts the session itself).
+        let label = linkFresh ? "LINK" : (game.connectedCount > 0 ? "NO POSE" : "NO PEER")
+        let tone = linkFresh ? Theme.accent : Theme.danger
+        return HStack(spacing: 6) {
             Circle()
-                .fill(linkFresh ? Theme.accent : Theme.danger)
+                .fill(tone)
                 .frame(width: 7, height: 7)
-            Text(linkFresh ? "LINK" : "NO LINK")
+            Text(label)
                 .font(.system(size: 9, weight: .heavy))
                 .tracking(1)
                 .foregroundColor(linkFresh ? Theme.accent : Theme.dim)

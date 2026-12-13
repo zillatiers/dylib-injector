@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 @main
 struct ARLaserTagApp: App {
@@ -15,6 +16,7 @@ struct ARLaserTagApp: App {
 
 struct RootView: View {
     @EnvironmentObject var game: GameModel
+    @Environment(\.scenePhase) private var scenePhase
     // One AR session for the whole app life. Starting it at launch (not at
     // match start) is what lets the two iPads merge into a shared world map
     // before the first shot, so pose positions mean the same thing on both.
@@ -47,6 +49,25 @@ struct RootView: View {
         .animation(.easeInOut(duration: 0.18), value: game.scanTarget)
         .animation(.easeInOut(duration: 0.18), value: game.calibrateOpen)
         .statusBarHidden(true)
-        .onAppear { ar.attach(to: game) }
+        .onAppear {
+            ar.attach(to: game)
+            // During a match the iPad is held up and watched, not touched every
+            // few seconds. Without this the auto-lock dims the screen, pauses
+            // the AR session and silently kills the pose link mid-round.
+            UIApplication.shared.isIdleTimerDisabled = true
+        }
+        .onChange(of: scenePhase) { phase in
+            switch phase {
+            case .active:
+                UIApplication.shared.isIdleTimerDisabled = true
+                // Coming back from the app switcher or a lock does not restart
+                // ARKit by itself; the camera view keeps its last frame, so the
+                // game looks alive while every pose has stopped.
+                ar.resume()
+            default:
+                UIApplication.shared.isIdleTimerDisabled = false
+                ar.suspend()
+            }
+        }
     }
 }

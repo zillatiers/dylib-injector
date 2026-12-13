@@ -135,8 +135,9 @@ extension Connectivity: MCSessionDelegate {
         switch kind {
         case 0x01:
             guard let msg = try? JSONDecoder().decode(NetMessage.self, from: body) else { return }
-            // Poses are fire-and-forget; everything else must not be dropped.
-            self.rebroadcast(data, except: peerID, reliable: msg.t != "pose")
+            // Poses are as load-bearing as hits now: a relay that drops them
+            // turns the far side of a three-player match invisible.
+            self.rebroadcast(data, except: peerID, reliable: true)
             DispatchQueue.main.async {
                 self.onMessage?(msg, peerID.displayName)
             }

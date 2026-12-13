@@ -887,7 +887,10 @@ final class GameModel: ObservableObject {
         var msg = NetMessage(t: "pose")
         msg.id = myID
         msg.matrix = matrix.floatArray
-        connectivity.send(msg, reliable: false)
+        // Reliable. A dropped pose is a dropped target: the HUD says NO LINK
+        // and every shot answers NO POSE. Ten of these a second is a few KB,
+        // far cheaper than a match where half the frames never arrive.
+        connectivity.send(msg)
     }
 
     func isAlive(_ id: String) -> Bool {
