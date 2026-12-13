@@ -32,6 +32,11 @@ struct RootView: View {
                     BodyScanOverlay(ar: ar, target: target)
                         .id(target.id)
                         .transition(.opacity)
+                } else if game.calibrateOpen {
+                    // Same trick for the world check: live camera behind the
+                    // name buttons, so the player points at a person.
+                    CalibrateOverlay(ar: ar)
+                        .transition(.opacity)
                 } else {
                     LobbyView(ar: ar)
                 }
@@ -40,6 +45,7 @@ struct RootView: View {
             }
         }
         .animation(.easeInOut(duration: 0.18), value: game.scanTarget)
+        .animation(.easeInOut(duration: 0.18), value: game.calibrateOpen)
         .statusBarHidden(true)
         .onAppear { ar.attach(to: game) }
     }

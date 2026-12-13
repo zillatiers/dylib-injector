@@ -95,6 +95,12 @@ final class GameModel: ObservableObject {
     // Scan overlay routing: non-nil means the camera-visible scan screen is up.
     @Published var scanTarget: ScanTarget?
 
+    // Pre-round calibration. Each device reports what it saw for a directed
+    // pair; the host gates START until every pair is confirmed both ways.
+    @Published var calibrateOpen = false
+    @Published var calibrations: [String: CalibrationReport] = [:]
+    @Published var calibrationOverride = false
+
     // Manual team pick. Default blue; persisted so a player keeps their side
     // between launches until they tap the other colour.
     static let teamStoreKey = "teamChoice.v1"
@@ -228,8 +234,16 @@ final class GameModel: ObservableObject {
             Diag.log("match start blocked teams=\(Set(roster.map { $0.team }).count) roster=\(roster.count)")
             return
         }
+        // Every pair must have proved it shares a world, unless the host has
+        // explicitly overridden. A match started on unmerged worlds is the
+        // exact failure the calibration exists to catch.
+        guard calibrationComplete || calibrationOverride else {
+            Diag.log("match start blocked calibration pairs=\(calibrationPairs.count) done=\(calibrationPairs.filter { calibrationStatus($0.0, $0.1) == .confirmed }.count)")
+            return
+        }
         Diag.log("match start roster=\(roster.count) peers=\(connectivity.connectedPeers.count)")
         scanTarget = nil
+        calibrateOpen = false
         publishBody()
         startMatchInternal()
         var msg = NetMessage(t: "start")
@@ -368,6 +382,9 @@ final class GameModel: ObservableObject {
                     Diag.log("team auto-balance id=\(name) -> \(team)")
                 }
                 roster.append(RosterEntry(id: id, name: name, team: team, isHost: false))
+                // A new pair has never been calibrated; do not let an old
+                // override carry the match past it.
+                calibrationOverride = false
             }
             broadcastRoster()
             publishBody()
@@ -416,6 +433,13 @@ final class GameModel: ObservableObject {
             BodyPhotoStore.save(data: data, kind: kind, for: id)
             photoRevision += 1
 
+        case "calibrate":
+            // Directed pair result from one player's point of view. The host
+            // relay already forwarded it, so every device can show the full
+            // matrix without asking for it again.
+            guard let from = m.fromID, let to = m.toID, let ok = m.ok else { return }
+            recordCalibration(from: from, to: to, ok: ok, errorMetres: m.errorMetres ?? 0)
+
         case "start":
             if !isHost {
                 if let players = m.players, !players.isEmpty {
@@ -424,6 +448,7 @@ final class GameModel: ObservableObject {
                 if !roster.contains(where: { $0.id == myID }) { sendHello() }
                 phase = .playing
                 scanTarget = nil
+                calibrateOpen = false
                 poses = [:]
                 resetSelf()
                 remaining = m.remaining ?? Self.matchSeconds
@@ -698,6 +723,81 @@ final class GameModel: ObservableObject {
 
     func endScan() {
         scanTarget = nil
+    }
+
+    // MARK: - calibration
+
+    func beginCalibrate() {
+        Diag.log("calibrate open roster=\(roster.count)")
+        calibrateOpen = true
+    }
+
+    func endCalibrate() {
+        calibrateOpen = false
+    }
+
+    // Called by the player who just tapped a name: record locally, then tell
+    // everyone. The host relay carries it to the rest of the squad, so the
+    // matrix is identical on every device.
+    func reportCalibration(to: String, ok: Bool, errorMetres: Float) {
+        recordCalibration(from: myID, to: to, ok: ok, errorMetres: errorMetres)
+        var msg = NetMessage(t: "calibrate")
+        msg.fromID = myID
+        msg.toID = to
+        msg.ok = ok
+        msg.errorMetres = errorMetres
+        connectivity.send(msg)
+    }
+
+    func recordCalibration(from: String, to: String, ok: Bool, errorMetres: Float) {
+        guard from != to else { return }
+        calibrations["\(from)->\(to)"] = CalibrationReport(ok: ok, errorMetres: errorMetres, at: Date())
+        Diag.log(String(format: "calibrate %@->%@ ok=%@ error=%.2f m",
+                        displayName(from), displayName(to),
+                        ok ? "true" : "false", errorMetres))
+    }
+
+    private func displayName(_ id: String) -> String {
+        if id == myID { return myName.isEmpty ? "me" : myName }
+        return roster.first(where: { $0.id == id })?.name ?? "?"
+    }
+
+    // Every unordered pair of players. A pair is only done when BOTH
+    // directions confirmed: each player has to see the other in a world that
+    // matches, otherwise one of them is calibrating against a phantom.
+    var calibrationPairs: [(String, String)] {
+        let ids = roster.map { $0.id }
+        var pairs: [(String, String)] = []
+        var i = 0
+        while i < ids.count {
+            var j = i + 1
+            while j < ids.count {
+                pairs.append((ids[i], ids[j]))
+                j += 1
+            }
+            i += 1
+        }
+        return pairs
+    }
+
+    func calibrationStatus(_ a: String, _ b: String) -> CalibrationStatus {
+        let ab = calibrations["\(a)->\(b)"]
+        let ba = calibrations["\(b)->\(a)"]
+        if let ab, !ab.ok { return .mismatch(ab.errorMetres) }
+        if let ba, !ba.ok { return .mismatch(ba.errorMetres) }
+        if (ab?.ok ?? false) && (ba?.ok ?? false) { return .confirmed }
+        return .pending
+    }
+
+    var calibrationComplete: Bool {
+        calibrationPairs.allSatisfy { calibrationStatus($0.0, $0.1) == .confirmed }
+    }
+
+    var calibrationHasMismatch: Bool {
+        calibrationPairs.contains { pair in
+            if case .mismatch = calibrationStatus(pair.0, pair.1) { return true }
+            return false
+        }
     }
 
     // A measured volume is stored against the player it belongs to, not against

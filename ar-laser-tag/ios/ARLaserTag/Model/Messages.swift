@@ -42,6 +42,13 @@ struct NetMessage: Codable {
     // "back", "face". JPEG, already downscaled for the wire.
     var photoKind: String? = nil
     var photo: Data? = nil
+    // Pre-round calibration handshake: FROM pointed at TO and compared the
+    // pose distance with the person's apparent distance. Optional like every
+    // other field, so an older client simply ignores it.
+    var fromID: String? = nil
+    var toID: String? = nil
+    var ok: Bool? = nil
+    var errorMetres: Float? = nil
 
     init(t: String) {
         self.t = t

@@ -315,6 +315,8 @@ struct LobbyView: View {
                 rosterRow(entry)
             }
 
+            worldCheck
+
             Spacer(minLength: 0)
 
             if game.isHost {
@@ -324,14 +326,26 @@ struct LobbyView: View {
                         .foregroundColor(Theme.warn)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                if game.roster.count >= 2, !game.calibrationComplete {
+                    Toggle(isOn: $game.calibrationOverride) {
+                        Text("Start anyway (worlds unconfirmed)")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(Theme.warn)
+                    }
+                    .toggleStyle(.switch)
+                    .tint(Theme.warn)
+                }
+                let canStart = !game.roster.isEmpty
+                    && game.teamsReady
+                    && (game.calibrationComplete || game.calibrationOverride)
                 Button {
                     game.startMatch()
                 } label: {
                     primaryLabel("Start match", icon: "play.fill")
                 }
                 .buttonStyle(.plain)
-                .disabled(game.roster.isEmpty || !game.teamsReady)
-                .opacity(game.roster.isEmpty || !game.teamsReady ? 0.4 : 1)
+                .disabled(!canStart)
+                .opacity(canStart ? 1 : 0.4)
             }
 
             if game.isHost || game.isBrowsing || !game.roster.isEmpty {
@@ -447,6 +461,92 @@ struct LobbyView: View {
         .padding(11)
         .background(Color.white.opacity(0.05))
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    // Host-visible gate and everyone-visible matrix: which pairs have proved
+    // they share a world. A pair needs a confirmation in both directions.
+    private var worldCheck: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("WORLD CHECK")
+                    .font(.system(size: 11, weight: .bold))
+                    .tracking(1.6)
+                    .foregroundColor(Theme.dim)
+                Spacer()
+                Button {
+                    game.beginCalibrate()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "scope")
+                            .font(.system(size: 11, weight: .bold))
+                        Text("CALIBRATE")
+                            .font(.system(size: 10, weight: .heavy))
+                            .tracking(0.6)
+                    }
+                    .foregroundColor(Color.black.opacity(0.85))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(Theme.accent)
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
+            if game.roster.count < 2 {
+                Text("Solo bench — nothing to pair yet.")
+                    .font(.system(size: 11))
+                    .foregroundColor(Theme.dim)
+            } else {
+                ForEach(Array(game.calibrationPairs.enumerated()), id: \.offset) { item in
+                    pairRow(item.element)
+                }
+                if game.calibrationHasMismatch {
+                    Text("Both players stand still, wait for the AR worlds to merge, then try again.")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(Theme.warn)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if !game.calibrationComplete {
+                    Text("Point the camera at each player and tap THAT'S NAME. Both directions must confirm before START unlocks.")
+                        .font(.system(size: 10))
+                        .foregroundColor(Theme.dim)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .padding(.top, 2)
+    }
+
+    private func pairRow(_ pair: (String, String)) -> some View {
+        let status = game.calibrationStatus(pair.0, pair.1)
+        return HStack(spacing: 8) {
+            Text("\(playerName(pair.0)) ↔ \(playerName(pair.1))")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(Theme.text.opacity(0.9))
+            Spacer(minLength: 2)
+            switch status {
+            case .confirmed:
+                Label("CONFIRMED", systemImage: "checkmark.circle.fill")
+                    .font(.system(size: 9, weight: .heavy))
+                    .foregroundColor(Theme.accent)
+            case .mismatch(let error):
+                Text(String(format: "MISMATCH · %.1f m", error))
+                    .font(.system(size: 9, weight: .heavy))
+                    .foregroundColor(Theme.warn)
+            case .pending:
+                Text("WAITING")
+                    .font(.system(size: 9, weight: .heavy))
+                    .foregroundColor(Theme.dim)
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .background(Color.white.opacity(0.05))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    private func playerName(_ id: String) -> String {
+        if id == game.myID { return game.myName.isEmpty ? "you" : game.myName }
+        return game.roster.first(where: { $0.id == id })?.name ?? "?"
     }
 
     private func avatar(entry: RosterEntry, face: UIImage?) -> some View {

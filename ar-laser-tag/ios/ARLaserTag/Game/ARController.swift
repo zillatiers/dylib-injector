@@ -115,8 +115,7 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
     //
     // `clean` hides the weapon rig for the frame so the photo is of the person,
     // not the virtual gun. The rig is restored before the caller gets the image.
-    func snapshot(clean: Bool = false) -> UIImage? {
-        guard let sceneView else { return nil }
+    func snapshot(clean: Bool = false) -> UIImage? {        guard let sceneView else { return nil }
         let work = { () -> UIImage? in
             guard clean else { return sceneView.snapshot() }
             let rigWasHidden = self.rigNode?.isHidden ?? false
@@ -135,6 +134,12 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
         var image: UIImage?
         DispatchQueue.main.sync { image = work() }
         return image
+    }
+
+    // The current AR frame, for callers that need the camera pose, intrinsics
+    // and the captured image at one instant (calibration). Main thread only.
+    func currentFrame() -> ARFrame? {
+        sceneView?.session.currentFrame
     }
 
     // Raw camera frame as an image, without the SceneKit render. Fallback for a
