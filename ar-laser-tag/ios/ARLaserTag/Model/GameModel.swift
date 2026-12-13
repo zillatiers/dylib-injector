@@ -349,6 +349,13 @@ final class GameModel: ObservableObject {
             if let peerName { peerToPlayer[peerName.trimmingCharacters(in: .whitespaces)] = id }
             if let body = m.body { bodyProfiles[id] = body }
             if let index = roster.firstIndex(where: { $0.id == id }) {
+                // Two devices claiming one player id means both were installed
+                // from the same app container (backup restore, cloned data).
+                // Every hit addressed to one then lands on the other, which is
+                // the only way damage can reach a player the ray never touched.
+                if let other = peerToPlayer.first(where: { $0.key != (peerName ?? "") && $0.value == id }) {
+                    Diag.log("id collision id=\(id) peers=\(other.key),\(peerName ?? "-") name=\(name)")
+                }
                 roster[index].name = name
                 if let team = m.team { roster[index].team = team == 0 ? 0 : 1 }
             } else {

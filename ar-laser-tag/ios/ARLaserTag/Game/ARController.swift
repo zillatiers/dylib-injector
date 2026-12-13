@@ -395,6 +395,11 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
         let name: String
         let distance: Float
         let point: SIMD3<Float>
+        // How far the body's centre line sits from the ray, in body-widths.
+        // 0 is dead centre on the chest, 1 is a graze. Two players standing
+        // close both intersect the ray; this is the number that decides which
+        // one the crosshair was actually on.
+        let score: Float
     }
 
     private enum ShotOutcome {
@@ -420,40 +425,72 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
         let enemies = game.roster.filter { $0.team != team && $0.id != game.myID }
         guard !enemies.isEmpty else { return .miss("SAME TEAM · NO TARGET") }
 
-        var best: (hit: Hit, along: Float)?
+        var best: (hit: Hit, score: Float, along: Float)?
         var sawPose = false
         var lastName = "TARGET"
+        var mismatched: String?
 
         for entry in enemies {
-            guard let targetPose = game.livePose(entry.id) else { continue }
+            // Half a second, not 1.2: a running player's mannequin lags a full
+            // half-second behind at the old window, which is how a shot aimed
+            // at one person landed on another.
+            guard let targetPose = game.livePose(entry.id, maxAge: 0.5) else { continue }
             sawPose = true
             lastName = entry.name
+
+            let device = position(targetPose)
+            let separation = simd_length(device - origin)
+            // Two iPads cannot be 20 cm apart, and nobody in a house shoots
+            // 30 m. A pose outside that band is a different ARKit world
+            // origin, not a target — hitting its phantom body would damage
+            // whoever happens to own it.
+            guard separation > 0.35, separation < 30 else {
+                mismatched = entry.name
+                continue
+            }
             guard game.isAlive(entry.id) else { continue }
 
             let profile = game.bodyProfile(for: entry.id)
             if loggedProfiles.insert(entry.id).inserted {
                 Diag.log("hit profile \(entry.name) scanned=\(profile.scanned) h=\(profile.height) w=\(profile.shoulderWidth) d=\(profile.chestDepth) colour=\(profile.frontColor?.name ?? "-")")
             }
-            guard let along = bodyIntersection(
+            guard let found = bodyIntersection(
                 origin: origin,
                 direction: dir,
                 pose: targetPose,
                 profile: profile,
                 scale: scale
             ) else { continue }
-            guard along > 0.4, along < maxDistance else { continue }
+            guard found.entry > 0.4, found.entry < maxDistance else { continue }
 
-            if best == nil || along < best!.along {
-                best = (Hit(playerID: entry.id, name: entry.name, distance: along, point: origin + dir * along), along)
+            // Angular identity, not raw distance. The player whose centre line
+            // is closest to the crosshair wins; distance only breaks ties
+            // inside 5 cm of that.
+            if let current = best {
+                if found.score < current.score - 0.05
+                    || (abs(found.score - current.score) <= 0.05 && found.entry < current.along) {
+                    best = (Hit(playerID: entry.id, name: entry.name, distance: found.entry,
+                                point: origin + dir * found.entry, score: found.score),
+                            found.score, found.entry)
+                }
+            } else {
+                best = (Hit(playerID: entry.id, name: entry.name, distance: found.entry,
+                            point: origin + dir * found.entry, score: found.score),
+                        found.score, found.entry)
             }
         }
 
         guard sawPose else { return .miss("NO POSE · \(lastName.uppercased())") }
-        guard let best else { return .miss("MISS · \(lastName.uppercased())") }
+        guard let best else {
+            if let mismatched {
+                return .miss("POSE MISMATCH · \(mismatched.uppercased())")
+            }
+            return .miss("MISS · \(lastName.uppercased())")
+        }
 
         // The target's own iPad rides in front of their chest; occlusion must
         // not read their hardware as a wall between the two of you.
-        let targetDevice = game.livePose(best.hit.playerID).map { position($0) }
+        let targetDevice = game.livePose(best.hit.playerID, maxAge: 0.5).map { position($0) }
         if let blocker = occlusion(
             from: origin,
             direction: dir,
@@ -462,7 +499,17 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
         ) {
             return .miss("BLOCKED \(blocker.kind) · \(String(format: "%.1f", blocker.distance)) m")
         }
+        Diag.log(String(format: "shot pick %@ score=%.2f along=%.2f", best.hit.name, best.score, best.along))
         return .hit(best.hit)
+    }
+
+    // What the ray found on one body. `entry` is metres to the surface;
+    // `score` is how far the ray passes from that volume's centre line,
+    // divided by the volume's own half-width. One number ranks two players
+    // standing shoulder to shoulder, which raw entry distance cannot.
+    private struct BodyHit {
+        let entry: Float
+        let score: Float
     }
 
     // Ray against the player's real body, placed in world space from the
@@ -478,7 +525,7 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
         pose: simd_float4x4,
         profile: BodyProfile,
         scale: Float
-    ) -> Float? {
+    ) -> BodyHit? {
         let up = SIMD3<Float>(0, 1, 0)
         let facing = horizontalFacing(pose)
         let right = simd_normalize(simd_cross(up, facing))
@@ -493,9 +540,27 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
         let halfW = max(0.20, profile.halfWidth)
         let halfD = max(0.12, profile.halfDepth)
 
-        var nearest: Float?
+        var best: BodyHit?
 
-        func addBox(_ centreY: Float, _ halfHeight: Float, _ width: Float, _ depth: Float) {
+        // A volume only competes with the volumes of the same body first; the
+        // best-scoring volume is what this player presents to the crosshair.
+        func offer(_ entry: Float, _ centre: SIMD3<Float>, _ normaliser: Float) {
+            guard entry > 0 else { return }
+            let rel = centre - origin
+            let along = simd_dot(rel, direction)
+            let perpendicular = simd_length(rel - direction * along)
+            let score = perpendicular / max(0.08, normaliser)
+            if let current = best {
+                if score < current.score - 0.05
+                    || (abs(score - current.score) <= 0.05 && entry < current.entry) {
+                    best = BodyHit(entry: entry, score: score)
+                }
+            } else {
+                best = BodyHit(entry: entry, score: score)
+            }
+        }
+
+        func addBox(_ centreY: Float, _ halfHeight: Float, _ halfWidth: Float, _ halfDepth: Float) {
             let centre = SIMD3<Float>(base.x, floorY + centreY, base.z)
             guard let t = boxEntry(
                 origin: origin,
@@ -504,9 +569,9 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
                 right: right,
                 up: up,
                 forward: facing,
-                extents: SIMD3<Float>(width, halfHeight, depth)
-            ), t > 0 else { return }
-            nearest = min(nearest ?? t, t)
+                extents: SIMD3<Float>(halfWidth, halfHeight, halfDepth)
+            ) else { return }
+            offer(t, centre, halfWidth)
         }
 
         addBox(0.24 * h, 0.24 * h, max(0.13, halfW * 0.65) * scale, max(0.10, halfD * 0.80) * scale)   // legs
@@ -521,11 +586,11 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
             direction: direction,
             center: headCentre,
             radius: headRadius
-        ), t > 0 {
-            nearest = min(nearest ?? t, t)
+        ) {
+            offer(t, headCentre, headRadius)
         }
 
-        return nearest
+        return best
     }
 
     // Floor Y for a body of this height. A detected horizontal plane only
