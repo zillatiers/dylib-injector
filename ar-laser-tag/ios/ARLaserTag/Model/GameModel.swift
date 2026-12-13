@@ -547,7 +547,13 @@ final class GameModel: ObservableObject {
         guard phase == .playing else { return }
         guard let shooterEntry = roster.first(where: { $0.id == shooter }),
               let targetEntry = roster.first(where: { $0.id == target }) else { return }
-        guard shooterEntry.team != targetEntry.team else { return }
+        // Second guard: ARController already refuses a same-team pick, but a
+        // client can send a raw hitRequest, so the host verifies team again
+        // before any HP moves.
+        guard shooterEntry.team != targetEntry.team else {
+            Diag.log("hit rejected reason=same team shooter=\(shooterEntry.name) target=\(targetEntry.name)")
+            return
+        }
 
         let now = Date()
         if let until = deadUntil[target], until > now { return }

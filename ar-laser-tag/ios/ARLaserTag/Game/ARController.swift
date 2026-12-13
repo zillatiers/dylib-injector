@@ -393,6 +393,7 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
     private struct Hit {
         let playerID: String
         let name: String
+        let team: Int
         let distance: Float
         let point: SIMD3<Float>
         // How far the body's centre line sits from the ray, in body-widths.
@@ -406,6 +407,12 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
         case hit(Hit)
         case miss(String)
     }
+
+    // Above this the ray is not on a body: 1.0 means it passes more than one
+    // half-width from the nearest volume's centre line. Without a ceiling the
+    // "lowest score wins" rule still awarded a hit to whichever opponent was
+    // least wrong, which is how a shot into empty space damaged the other team.
+    private let maxAngularScore: Float = 1.0
 
     // One trigger pull, one verdict. Every rejection path names itself so the
     // HUD can say why nothing happened: wrong team, stale pose, clean miss, or
@@ -422,19 +429,26 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
         let scale: Float = game.aiming ? 1.0 : 1.15
         let maxDistance = Float(GameModel.maxHitDistance)
 
-        let enemies = game.roster.filter { $0.team != team && $0.id != game.myID }
-        guard !enemies.isEmpty else { return .miss("SAME TEAM · NO TARGET") }
+        // Every other player is a candidate, teammates included. A shot aimed
+        // at a friend must resolve to that friend and then be refused by team —
+        // not skip them and land on the enemy standing behind.
+        let others = game.roster.filter { $0.id != game.myID }
+        guard !others.isEmpty else { return .miss("SAME TEAM · NO TARGET") }
+        let onlyTeammates = others.allSatisfy { $0.team == team }
 
         var best: (hit: Hit, score: Float, along: Float)?
         var sawPose = false
         var lastName = "TARGET"
         var mismatched: String?
 
-        for entry in enemies {
+        for entry in others {
             // Half a second, not 1.2: a running player's mannequin lags a full
             // half-second behind at the old window, which is how a shot aimed
             // at one person landed on another.
-            guard let targetPose = game.livePose(entry.id, maxAge: 0.5) else { continue }
+            guard let targetPose = game.livePose(entry.id, maxAge: 0.5) else {
+                Diag.log("shot rejected reason=no pose name=\(entry.name)")
+                continue
+            }
             sawPose = true
             lastName = entry.name
 
@@ -445,10 +459,15 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
             // origin, not a target — hitting its phantom body would damage
             // whoever happens to own it.
             guard separation > 0.35, separation < 30 else {
+                Diag.log(String(format: "shot rejected reason=world mismatch name=%@ separation=%.2f",
+                                entry.name, separation))
                 mismatched = entry.name
                 continue
             }
-            guard game.isAlive(entry.id) else { continue }
+            guard game.isAlive(entry.id) else {
+                Diag.log("shot rejected reason=dead name=\(entry.name)")
+                continue
+            }
 
             let profile = game.bodyProfile(for: entry.id)
             if loggedProfiles.insert(entry.id).inserted {
@@ -460,32 +479,58 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
                 pose: targetPose,
                 profile: profile,
                 scale: scale
-            ) else { continue }
-            guard found.entry > 0.4, found.entry < maxDistance else { continue }
+            ) else {
+                Diag.log(String(format: "shot rejected reason=no body name=%@ separation=%.2f",
+                                entry.name, separation))
+                continue
+            }
+            guard found.entry > 0.4, found.entry < maxDistance else {
+                Diag.log(String(format: "shot rejected reason=range name=%@ along=%.2f",
+                                entry.name, found.entry))
+                continue
+            }
 
             // Angular identity, not raw distance. The player whose centre line
             // is closest to the crosshair wins; distance only breaks ties
             // inside 5 cm of that.
+            let hit = Hit(playerID: entry.id, name: entry.name, team: entry.team,
+                          distance: found.entry, point: origin + dir * found.entry,
+                          score: found.score)
             if let current = best {
                 if found.score < current.score - 0.05
                     || (abs(found.score - current.score) <= 0.05 && found.entry < current.along) {
-                    best = (Hit(playerID: entry.id, name: entry.name, distance: found.entry,
-                                point: origin + dir * found.entry, score: found.score),
-                            found.score, found.entry)
+                    best = (hit, found.score, found.entry)
                 }
             } else {
-                best = (Hit(playerID: entry.id, name: entry.name, distance: found.entry,
-                            point: origin + dir * found.entry, score: found.score),
-                        found.score, found.entry)
+                best = (hit, found.score, found.entry)
             }
         }
 
         guard sawPose else { return .miss("NO POSE · \(lastName.uppercased())") }
         guard let best else {
+            // Only teammates on the roster and the ray found no body at all:
+            // there was nothing this shot could legally damage.
+            if onlyTeammates { return .miss("SAME TEAM · NO TARGET") }
             if let mismatched {
                 return .miss("POSE MISMATCH · \(mismatched.uppercased())")
             }
             return .miss("MISS · \(lastName.uppercased())")
+        }
+
+        // A body only barely on the ray is not the target. Without this ceiling
+        // a shot into empty space still picked the least-wrong opponent.
+        guard best.score <= maxAngularScore else {
+            Diag.log(String(format: "shot rejected reason=angular score=%.2f limit=%.2f name=%@",
+                            best.score, maxAngularScore, best.hit.name))
+            return .miss("MISS · \(best.hit.name.uppercased())")
+        }
+
+        // Teammates stay candidates so an aimed shot at a friend resolves to
+        // that friend and stops here. They never reach occlusion or damage.
+        guard best.hit.team != team else {
+            Diag.log(String(format: "shot rejected reason=same team name=%@ score=%.2f along=%.2f",
+                            best.hit.name, best.score, best.along))
+            return .miss("SAME TEAM · \(best.hit.name.uppercased())")
         }
 
         // The target's own iPad rides in front of their chest; occlusion must
@@ -497,9 +542,12 @@ final class ARController: NSObject, ObservableObject, ARSessionDelegate {
             bodyEntry: best.hit.distance,
             targetDevice: targetDevice
         ) {
+            Diag.log(String(format: "shot rejected reason=blocked kind=%@ distance=%.2f name=%@",
+                            blocker.kind, blocker.distance, best.hit.name))
             return .miss("BLOCKED \(blocker.kind) · \(String(format: "%.1f", blocker.distance)) m")
         }
-        Diag.log(String(format: "shot pick %@ score=%.2f along=%.2f", best.hit.name, best.score, best.along))
+        Diag.log(String(format: "shot pick %@ team=%d score=%.2f along=%.2f",
+                        best.hit.name, best.hit.team, best.score, best.along))
         return .hit(best.hit)
     }
 
